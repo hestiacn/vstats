@@ -4,6 +4,7 @@ import datetime
 import glob
 import gzip
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import stat
 import subprocess
 
 MONTHS = b'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
+MONTH_NUMBERS = dict(zip(MONTHS, range(1, 13)))
 LINE = re.compile(
     rb'^(?P<host>\S+) (?P<ident>\S+) (?P<user>\S+) '
     rb'\[(?P<day>\d{2})/(?P<month>[A-Za-z]{3})/(?P<year>\d{4}):'
@@ -26,6 +28,24 @@ CONNECTION = re.compile(rb'^(?P<classic> (?:"(?:[^"\\]|\\.)*" ){1}"(?:[^"\\]|\\.
                         rb' "(?P<dest>(?:[^"\\]|\\.){0,128})" "(?P<platform>(?:[^"\\]|\\.){0,128})"\s*$')
 ROTATION = re.compile(r'-\d{8}(?:\.gz)?$')
 BASE_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
+APACHE_RECORD_START = re.compile(rb'^\S+ \S+ \S+ \[')
+INTERRUPTED_WRITE_BLOCK = 4096
+TIMESTAMP_WITNESS = b'01/Jan/2000:00:00:00 +0000'
+COMBINED_WITNESS = b'] "-" 200 0 "-" "-" VSTATS2 1 0 "-" "-" "-" "-"'
+
+
+def record_epoch(match):
+    month = MONTH_NUMBERS.get(match['month'], 0)
+    local = datetime.datetime(
+        int(match.group('year')), month, int(match.group('day')),
+        int(match.group('hour')), int(match.group('minute')), int(match.group('second')))
+    zone_hour, zone_minute = int(match.group('tzhour')), int(match.group('tzminute'))
+    if zone_hour > 14 or zone_minute > 59:
+        raise ValueError('invalid numeric timezone')
+    offset = (zone_hour * 60 + zone_minute) * 60
+    if match.group('sign') == b'-':
+        offset = -offset
+    return calendar.timegm(local.timetuple()) - offset
 
 
 def normalize(line, with_fields=False):
@@ -63,17 +83,7 @@ def normalize(line, with_fields=False):
         uri = parts[1].split(b'?', 1)[0]
         if uri in (b'/vstats', b'/vstats-control') or uri.startswith((b'/vstats/', b'/vstats-control/')):
             return (None, None, 'statistics-request', None) if with_fields else (None, None, 'statistics-request')
-    month = MONTHS.index(match.group('month')) + 1
-    local = datetime.datetime(
-        int(match.group('year')), month, int(match.group('day')),
-        int(match.group('hour')), int(match.group('minute')), int(match.group('second')))
-    zone_hour, zone_minute = int(match.group('tzhour')), int(match.group('tzminute'))
-    if zone_hour > 14 or zone_minute > 59:
-        raise ValueError('invalid numeric timezone')
-    offset = (zone_hour * 60 + zone_minute) * 60
-    if match.group('sign') == b'-':
-        offset = -offset
-    epoch = calendar.timegm(local.timetuple()) - offset
+    epoch = record_epoch(match)
     utc = datetime.datetime.utcfromtimestamp(epoch)
     stamp = ('%02d/%s/%04d:%02d:%02d:%02d +0000' %
              (utc.day, MONTHS[utc.month - 1].decode('ascii'), utc.year,
@@ -84,6 +94,86 @@ def normalize(line, with_fields=False):
               # Apache %b uses '-' for a zero-byte response (mod_log_config).
               (b'0' if match.group('size') == b'-' else match.group('size')) + tail + b'\n')
     return (epoch, result, kind, connection) if with_fields else (epoch, result, kind)
+
+
+def parse_combined_recovery(line, match):
+    tail = match['tail']
+    if not (COMBINED.fullmatch(tail) or CONNECTION.fullmatch(tail)):
+        return None
+    try:
+        result = normalize(line, with_fields=True)
+        if result[2] == 'statistics-request':
+            # Recovery validates timestamps even for excluded rows.
+            datetime.datetime.utcfromtimestamp(record_epoch(match))
+        return result
+    except (ValueError, OverflowError):
+        return None
+
+
+def can_complete_predecessor(prefix):
+    """Prove the prefix can form a valid record without emitting invented data."""
+    header = APACHE_RECORD_START.match(prefix)
+    if not header:
+        return False
+    stamp, closed, _ = prefix[header.end():].partition(b']')
+    if closed:
+        endings = (COMBINED_WITNESS[i:] for i in range(1, len(COMBINED_WITNESS)))
+    elif len(stamp) <= len(TIMESTAMP_WITNESS):
+        endings = (TIMESTAMP_WITNESS[len(stamp):] + COMBINED_WITNESS,)
+    else:
+        return False
+    for ending in endings:
+        candidate = prefix + ending
+        match = LINE.fullmatch(candidate)
+        if match and parse_combined_recovery(candidate, match) is not None:
+            return True
+    return False
+
+
+def recover_interrupted_write(line, offset, block_size):
+    """Recover a combined record at the next evidenced short-write boundary."""
+    if block_size != INTERRUPTED_WRITE_BLOCK:
+        return None
+    split = block_size - offset % block_size
+    if split >= len(line) - 1:
+        return None
+    prefix, suffix = line[:split], line[split:]
+    earlier = LINE.fullmatch(prefix)
+    if earlier and (COMBINED.fullmatch(earlier['tail']) or CONNECTION.fullmatch(earlier['tail'])):
+        return None
+    later = LINE.fullmatch(suffix.rstrip(b'\r\n'))
+    if not later:
+        return None
+    try:
+        ipaddress.ip_address(later['host'].decode('ascii'))
+    except ValueError:
+        return None
+    recovered = parse_combined_recovery(suffix, later)
+    if recovered is None or not can_complete_predecessor(prefix):
+        return None
+    common_shaped = earlier is not None and not earlier['tail'].strip()
+    return recovered, offset + split, common_shaped
+
+
+def confirms_no_common(stream, limit):
+    """Require a full bounded scan with no complete common row."""
+    position = stream.tell()
+    try:
+        stream.seek(0)
+        while stream.tell() < limit:
+            line = stream.readline(limit - stream.tell())
+            if not line.endswith(b'\n'):
+                break
+            match = LINE.fullmatch(line.rstrip(b'\r\n'))
+            if match and not match['tail'].strip():
+                try:
+                    datetime.datetime.utcfromtimestamp(record_epoch(match))
+                except (ValueError, OverflowError):
+                    continue
+                return False
+        return stream.tell() == limit
+    finally:
+        stream.seek(position)
 
 
 def input_files(log_root, bases):
@@ -129,6 +219,7 @@ def build_snapshot(log_root, bases, work, source_metadata=None):
     output_path = os.path.join(work, 'access.log')
     evidence = {'rows': 0, 'accepted': 0, 'common': 0, 'combined': 0,
                 'statistics_requests': 0, 'rejected': 0, 'partial_lines': 0,
+                'recovered_records': 0, 'recoveries': [],
                 'rejections': [], 'files': [], 'months': [], 'timezone': 'UTC'}
     months = set()
     observability = {}
@@ -151,6 +242,8 @@ def build_snapshot(log_root, bases, work, source_metadata=None):
                                           'device': actual.st_dev, 'inode': actual.st_ino})
                 stream = gzip.GzipFile(fileobj=raw) if path.endswith('.gz') else raw
                 limit = None if path.endswith('.gz') else actual.st_size
+                recovery_enabled = limit is not None and ('format' not in declared or declared['format'] == 'combined')
+                combined_source = None
                 while limit is None or stream.tell() < limit:
                     remaining = -1 if limit is None else limit - stream.tell()
                     line = stream.readline(remaining)
@@ -163,11 +256,26 @@ def build_snapshot(log_root, bases, work, source_metadata=None):
                     try:
                         epoch, normalized, kind, connection = normalize(line, with_fields=True)
                     except (ValueError, OverflowError) as exc:
-                        evidence['rejected'] += 1
-                        if len(evidence['rejections']) < 20:
-                            evidence['rejections'].append({'path': path,
-                                'source_offset': stream.tell(), 'reason': str(exc)})
-                        continue
+                        end = stream.tell()
+                        recovery = None
+                        if recovery_enabled:
+                            recovery = recover_interrupted_write(line, end - len(line), actual.st_blksize)
+                        if recovery is not None and recovery[2]:
+                            if combined_source is None:
+                                combined_source = declared.get('format') == 'combined' and confirms_no_common(stream, limit)
+                            if not combined_source:
+                                recovery = None
+                        if recovery is None:
+                            evidence['rejected'] += 1
+                            if len(evidence['rejections']) < 20:
+                                evidence['rejections'].append({'path': path,
+                                    'source_offset': end, 'reason': str(exc)})
+                            continue
+                        (epoch, normalized, kind, connection), record_offset, _ = recovery
+                        evidence['recovered_records'] += 1
+                        if len(evidence['recoveries']) < 20:
+                            evidence['recoveries'].append({'path': path,
+                                'record_offset': record_offset, 'reason': str(exc)})
                     if kind == 'statistics-request':
                         evidence['statistics_requests'] += 1
                         continue
