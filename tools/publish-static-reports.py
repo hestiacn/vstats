@@ -3,6 +3,7 @@ import argparse
 import bisect
 import calendar
 from collections import Counter
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 import datetime
 import fcntl
@@ -512,6 +513,56 @@ def retain_failed_files(token):
     for name in os.listdir(os.path.join(BASE, 'work')):
         if name != token:
             remove_owned_directory(os.path.join(BASE, 'work'), name)
+
+
+def reclaim_failed_work(work):
+    """Remove scratch entries while retaining the input receipts at their paths."""
+    try:
+        parent = os.open(str(work.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            mode = os.stat(work.name, dir_fd=parent, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(mode):
+            raise OSError('Expected a real staging work directory: ' + str(work))
+        retained = set()
+        for directory, children, files, fd in os.fwalk(
+                work.name, topdown=False, follow_symlinks=False, dir_fd=parent):
+            for name in files:
+                if name == 'input-receipt.json' and stat.S_ISREG(
+                        os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    retained.add(directory)
+                else:
+                    os.unlink(name, dir_fd=fd)
+            for name in children:
+                child = os.path.join(directory, name)
+                if child in retained:
+                    retained.add(directory)
+                elif stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    os.unlink(name, dir_fd=fd)
+                else:
+                    os.rmdir(name, dir_fd=fd)
+        if work.name not in retained:
+            os.rmdir(work.name, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+@contextmanager
+def discard_failed_work(work):
+    """Reclaim scratch after a precommit failure."""
+    try:
+        yield
+    except Exception:
+        try:
+            reclaim_failed_work(work)
+        except Exception as error:
+            with suppress(Exception):
+                print('Failed staging work cleanup: ' + str(error), file=sys.stderr)
+        raise
 
 
 def _refresh_verified_evidence(account):
@@ -1199,6 +1250,8 @@ def legacy_main(account, apache_gid):
                 snapshot, evidence = (build_snapshot(SOURCE_LOG, settings['base_names'], site_work, settings['log_sources'])
                                       if settings.get('log_sources') else build_snapshot(SOURCE_LOG, settings['base_names'], site_work))
                 if evidence['rejected']:
+                    state['failed_input'] = {'site': site, 'rejected': evidence['rejected'],
+                                             'rejections': evidence['rejections']}
                     raise RuntimeError('Unexplained Apache record normalization failures: ' + site)
                 input_directory = os.path.join(BASE, 'input', site)
                 private_directory(input_directory, account.pw_gid)
@@ -1365,8 +1418,11 @@ def legacy_main(account, apache_gid):
         except Exception as exc:
             state['status'] = 'FAILED'
             state['error'] = str(exc)
-            with open(os.path.join(BASE, 'last-failure.json'), 'w', encoding='utf-8') as handle:
-                json.dump(state, handle, indent=2, sort_keys=True)
+            try:
+                with open(os.path.join(BASE, 'last-failure.json'), 'w', encoding='utf-8') as handle:
+                    json.dump(state, handle, indent=2, sort_keys=True)
+            except OSError as diagnostic_error:
+                print('Failed to write publisher failure diagnostics: ' + str(diagnostic_error), file=sys.stderr)
             try:
                 retain_failed_files(token)
             except Exception as cleanup_error:
@@ -1680,7 +1736,7 @@ def main():
         lock_handle = os.fdopen(os.dup(options.lock_fd), 'a')
     else:
         lock_handle = open(lock_path, 'a')
-    with lock_handle as lock:
+    with lock_handle as lock, ExitStack() as staging:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = os.path.basename(os.path.realpath(str(current)))
         previous_manifest_path = state_root / 'runs' / previous / 'manifest.json'
@@ -1757,6 +1813,7 @@ def main():
                     if old_coverage['needs_acknowledgement']:
                         raise RuntimeError('Previously published source coverage is unavailable; explicit retained-input rebuild required: ' + site)
         stage_base, stage_config, stage_web = run / 'base', run / 'config', run / 'web'
+        staging.enter_context(discard_failed_work(stage_base / 'work'))
         private_directory(str(stage_base), account.pw_gid)
         private_directory(str(stage_config), account.pw_gid)
         private_directory(str(stage_web), apache_gid)
@@ -1962,6 +2019,7 @@ def main():
         link = Path(real_web) / ('.current-' + token)
         os.symlink('generations/' + token, str(link))
         os.replace(str(link), str(current))
+        staging.pop_all()
         descriptor = os.open(real_web, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(descriptor)
