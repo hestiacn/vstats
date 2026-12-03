@@ -19,6 +19,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import stat
 import socket
 import subprocess
@@ -447,9 +448,12 @@ def render_root_index(generation, profiles, sites, generated_utc, apache_gid):
         count = format(sum(v['hits'] + v['nonviewed_hits'] for v in totals.values()), ',') if known else 'unavailable'
         label = html.escape(sites.get(site, {}).get('label', site))
         updated = html.escape(profile.get('updated_utc') or 'unavailable')
+        excluded = profile.get('ambiguous_input_rows', 0)
+        exclusion_note = ('<br><small>' + format(excluded, ',') + ' ambiguous input rows excluded</small>'
+                          if type(excluded) is int and excluded > 0 else '')
         rows.append("<tr><td style='overflow-wrap:anywhere'><a href='" + html.escape(site, quote=True) +
                     "/'>" + label + '</a><br><small>Reports as of ' + updated +
-                    '</small></td><td>' + count + '</td></tr>')
+                    '</small></td><td>' + count + exclusion_note + '</td></tr>')
     target = Path(generation) / 'index.html'
     if os.path.lexists(str(target)):
         info = os.lstat(str(target))
@@ -515,25 +519,30 @@ def retain_failed_files(token):
             remove_owned_directory(os.path.join(BASE, 'work'), name)
 
 
-def reclaim_failed_work(work):
-    """Remove scratch entries while retaining the input receipts at their paths."""
+def reclaim_failed_run(run):
+    """Remove unpublished staging data while retaining its diagnostic receipts."""
     try:
-        parent = os.open(str(work.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = os.open(str(run.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return
     try:
         try:
-            mode = os.stat(work.name, dir_fd=parent, follow_symlinks=False).st_mode
+            info = os.stat(run.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return
-        if not stat.S_ISDIR(mode):
-            raise OSError('Expected a real staging work directory: ' + str(work))
+        if not GENERATION.fullmatch(run.name) or not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+            raise OSError('Expected an owned staging run: ' + str(run))
         retained = set()
         for directory, children, files, fd in os.fwalk(
-                work.name, topdown=False, follow_symlinks=False, dir_fd=parent):
+                run.name, topdown=False, follow_symlinks=False, dir_fd=parent):
+            if os.fstat(fd).st_dev != info.st_dev:
+                raise OSError('Staging run contains a directory on another device: ' + directory)
+            relative = os.path.relpath(directory, run.name)
             for name in files:
-                if name == 'input-receipt.json' and stat.S_ISREG(
-                        os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                diagnostic = (name == 'input-receipt.json' or
+                              relative == 'base' and name in ('last-failure.json', 'status.json') or
+                              relative == '.' and name == 'manifest.json')
+                if diagnostic and stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
                     retained.add(directory)
                 else:
                     os.unlink(name, dir_fd=fd)
@@ -545,23 +554,28 @@ def reclaim_failed_work(work):
                     os.unlink(name, dir_fd=fd)
                 else:
                     os.rmdir(name, dir_fd=fd)
-        if work.name not in retained:
-            os.rmdir(work.name, dir_fd=parent)
+        if run.name not in retained:
+            os.rmdir(run.name, dir_fd=parent)
     finally:
         os.close(parent)
 
 
 @contextmanager
-def discard_failed_work(work):
-    """Reclaim scratch after a precommit failure."""
+def discard_failed_run(run, current, destination, link):
+    """Reclaim only the attempt that failed before publication."""
     try:
         yield
     except Exception:
         try:
-            reclaim_failed_work(work)
+            if current.resolve() != destination.resolve():
+                reclaim_failed_run(run)
+                if link.is_symlink() and os.readlink(str(link)) == 'generations/' + run.name:
+                    link.unlink()
+                if os.path.lexists(str(destination)):
+                    remove_owned_directory(str(destination.parent), run.name)
         except Exception as error:
             with suppress(Exception):
-                print('Failed staging work cleanup: ' + str(error), file=sys.stderr)
+                print('Failed staging run cleanup: ' + str(error), file=sys.stderr)
         raise
 
 
@@ -995,12 +1009,19 @@ def replay_behavior_site(account, site, snapshot, site_work, layer_info, token, 
         command.append('--include-automated-ips')
     environment = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'LANG': 'C', 'TZ': 'UTC', 'PYTHONDONTWRITEBYTECODE': '1',
                    'PERL5LIB': os.pathsep.join(PERL_LIBRARIES)}
-    proc = subprocess.Popen(command, cwd=BASE, env=environment, preexec_fn=as_statistics_user(account), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # The export runs a classifier per retained day. Keep a ten-minute floor
+    # and a thirty-minute ceiling while allowing larger corpora more time.
+    export_timeout = max(600, min(1800, 15 * len(receipt['days'])))
+    proc = subprocess.Popen(command, cwd=BASE, env=environment, preexec_fn=as_statistics_user(account),
+                            start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        stdout, stderr = proc.communicate(timeout=600)
+        stdout, stderr = proc.communicate(timeout=export_timeout)
     except subprocess.TimeoutExpired:
-        proc.kill(); proc.communicate()
-        raise RuntimeError('Behavioral export exceeded its heuristic execution guard')
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        raise RuntimeError('Behavioral export exceeded its heuristic execution guard '
+                           '({} seconds for {} retained days)'.format(export_timeout, len(receipt['days'])))
     diagnostic = os.path.join(LOG, site + '-behavior-export.log')
     with open(diagnostic, 'wb') as handle:
         handle.write(stdout + stderr)
@@ -1249,8 +1270,10 @@ def legacy_main(account, apache_gid):
                 private_directory(site_work, account.pw_gid)
                 snapshot, evidence = (build_snapshot(SOURCE_LOG, settings['base_names'], site_work, settings['log_sources'])
                                       if settings.get('log_sources') else build_snapshot(SOURCE_LOG, settings['base_names'], site_work))
-                if evidence['rejected']:
+                ambiguous = evidence.get('ambiguous_rejections', 0)
+                if evidence['rejected'] != ambiguous:
                     state['failed_input'] = {'site': site, 'rejected': evidence['rejected'],
+                                             'ambiguous_rejections': ambiguous,
                                              'rejections': evidence['rejections']}
                     raise RuntimeError('Unexplained Apache record normalization failures: ' + site)
                 input_directory = os.path.join(BASE, 'input', site)
@@ -1390,11 +1413,13 @@ def legacy_main(account, apache_gid):
                                      layer_info=layer_info, original=True)
                 request_count = sum(value['hits'] + value['nonviewed_hits'] for value in after.values())
                 print(json.dumps({'site': site, 'retained_records': evidence['accepted'],
+                                  'ambiguous_rejections': ambiguous,
                                   'months': sorted(after), 'requests_analyzed': request_count,
                                   'repeat_checked': options.verify_repeat}), flush=True)
             state['completed_utc'] = datetime.datetime.utcnow().isoformat() + 'Z'
             render_root_index(generation,
-                              {site: dict(values, updated_utc=state['completed_utc'])
+                              {site: dict(values, updated_utc=state['completed_utc'],
+                                          ambiguous_input_rows=values.get('input', {}).get('ambiguous_rejections', 0))
                                for site, values in state['sites'].items()},
                               sites, state['completed_utc'], apache_gid)
             state['validated_local_links'] = validate_report_links(generation)
@@ -1766,6 +1791,11 @@ def main():
                 raise RuntimeError('Unsafe configured site identifier')
         token = datetime.datetime.utcnow().strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
         run = state_root / 'runs' / token
+        destination = Path(real_web) / 'generations' / token
+        link = Path(real_web) / ('.current-' + token)
+        if any(os.path.lexists(str(path)) for path in (run, destination, link)):
+            raise RuntimeError('Publisher staging paths already exist')
+        staging.enter_context(discard_failed_run(run, current, destination, link))
         # Both the control service and the separate parser must traverse this
         # parent; raw data below remains readable only by the statistics group.
         private_directory(str(run), control_gid, mode=0o751)
@@ -1783,7 +1813,7 @@ def main():
             frozen_bases = tuple(sites[site]['base_names'])
             frozen_snapshot, frozen_input = (build_snapshot(SOURCE_LOG, frozen_bases, str(preflight), sites[site]['log_sources'])
                                             if sites[site].get('log_sources') else build_snapshot(SOURCE_LOG, frozen_bases, str(preflight)))
-            if frozen_input['rejected']:
+            if frozen_input['rejected'] != frozen_input.get('ambiguous_rejections', 0):
                 raise RuntimeError('Input normalization failed; current reports remain applied')
             source_days = set(observed)
             with open(frozen_snapshot, 'rb') as f:
@@ -1813,7 +1843,6 @@ def main():
                     if old_coverage['needs_acknowledgement']:
                         raise RuntimeError('Previously published source coverage is unavailable; explicit retained-input rebuild required: ' + site)
         stage_base, stage_config, stage_web = run / 'base', run / 'config', run / 'web'
-        staging.enter_context(discard_failed_work(stage_base / 'work'))
         private_directory(str(stage_base), account.pw_gid)
         private_directory(str(stage_config), account.pw_gid)
         private_directory(str(stage_web), apache_gid)
@@ -1913,6 +1942,7 @@ def main():
             # identity only after it has completed every native/link check.
             for site, values in stage_state['sites'].items():
                 profiles[site]['totals'] = values.get('totals', {})
+                profiles[site]['ambiguous_input_rows'] = values.get('input', {}).get('ambiguous_rejections', 0)
                 profiles[site]['view_totals'] = {'original': values.get('original_totals', values.get('totals', {})),
                     'confirmed': values.get('confirmed_totals', {}), 'requests': values.get('request_totals', {}),
                     'behavior': values.get('totals', {})}
@@ -2008,7 +2038,6 @@ def main():
         if options.trial:
             print(json.dumps({'status': 'TRIAL PASS', 'generation': token, 'published': False}), flush=True)
             return
-        destination = Path(real_web) / 'generations' / token
         if request:
             # A policy change while a long rebuild runs must prevent publication.
             Control(settings).authorize(queued_user(request), request['site'], fresh=True)
@@ -2016,7 +2045,6 @@ def main():
         subprocess.check_call(['/sbin/restorecon', '-R', str(destination)])
         # The profile/history manifest already exists. This is the sole public
         # commit point used by readers, the API and the next scheduled update.
-        link = Path(real_web) / ('.current-' + token)
         os.symlink('generations/' + token, str(link))
         os.replace(str(link), str(current))
         staging.pop_all()

@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
@@ -105,6 +106,27 @@ class Publisher(unittest.TestCase):
         (destination / 'history').write_bytes(b'new staged history')
         self.assertEqual((source / 'history').read_bytes(), b'previous history')
         self.assertNotEqual((source / 'history').stat().st_ino, (destination / 'history').stat().st_ino)
+
+    def test_behavioral_export_timeout_scales_and_terminates_its_group(self):
+        root = self.root
+        config = root / 'traffic-classification'
+        config.mkdir()
+        (config / 'awstats.example.test.json').write_text('{}', encoding='utf-8')
+        account = types.SimpleNamespace(pw_uid=os.geteuid(), pw_gid=os.getegid())
+        process = mock.Mock(pid=1234)
+        process.communicate.side_effect = [subprocess.TimeoutExpired('export', 1020), (b'', b'')]
+        receipt = {'days': {day: {} for day in range(68)}}
+
+        with mock.patch.multiple(publisher, APP=str(ROOT), BASE=str(root), CONFIG=str(root)), \
+                mock.patch.object(publisher, 'update_behavior_corpus', return_value=(str(root), receipt)), \
+                mock.patch.object(publisher, 'private_directory'), \
+                mock.patch.object(publisher.subprocess, 'Popen', return_value=process) as launch, \
+                mock.patch.object(publisher.os, 'killpg') as terminate:
+            with self.assertRaisesRegex(RuntimeError, '1020 seconds for 68 retained days'):
+                publisher.replay_behavior_site(account, 'example.test', 'input.log', str(root), {}, 'token', False)
+        self.assertTrue(launch.call_args[1]['start_new_session'])
+        self.assertEqual(process.communicate.call_args_list, [mock.call(timeout=1020), mock.call()])
+        terminate.assert_called_once_with(1234, publisher.signal.SIGKILL)
 
     def test_native_reports_keep_data_and_get_one_matching_filters_menu(self):
         html = '<html><body><nav style=\'padding:10px 16px;font:14px sans-serif\'>old controls</nav><section style=\'margin:10px 16px;padding:12px;border:1px solid #cbd5e1;font:14px sans-serif\'>filter explanation</section><div class="header-right"><div class="dropdown-menu" id="mobileMenu">\t</div>\n\t<button id="theme-toggle">theme</button></div><table id="counts"><td>123</td></table></body></html>'
@@ -394,10 +416,29 @@ class Publication(unittest.TestCase):
                 self.assertEqual(actual['effective_by_month']['2026-09']['scheduled_automation'], expected)
 
     def test_render_failure_cannot_publish_settings_or_modify_old_report(self):
-        with mock.patch.object(publisher,'decorate_generation',side_effect=RuntimeError('synthetic precommit failure')):
+        raw_source = self.root / 'source.log'
+        raw_source.write_bytes(b'original')
+
+        def fail_with_staged_data(*args):
+            run = next((self.state / 'runs').iterdir())
+            sample = run / 'base' / 'work' / 'attempt' / 'site'
+            sample.mkdir(parents=True)
+            (sample / 'input-receipt.json').write_text('{}', encoding='utf-8')
+            (sample / 'access.log').write_bytes(b'disposable')
+            (run / 'base' / 'last-failure.json').write_text('{"status":"FAILED"}', encoding='utf-8')
+            (run / 'base' / 'imported').symlink_to(raw_source)
+            raise RuntimeError('synthetic precommit failure')
+
+        with mock.patch.object(publisher, 'decorate_generation', side_effect=fail_with_staged_data):
             with self.assertRaises(RuntimeError):self.run_publisher()
         self.assertEqual((self.web/'current').resolve(),self.generation)
         self.assertEqual((self.generation/'example.test/2026-10/awstats.example.test.html').read_text(),self.report)
+        self.assertEqual(raw_source.read_bytes(), b'original')
+        run = next((self.state / 'runs').iterdir())
+        self.assertEqual(
+            {str(path.relative_to(run)) for path in run.rglob('*') if path.is_file()},
+            {'manifest.json', 'base/last-failure.json', 'base/work/attempt/site/input-receipt.json'}
+        )
 
     def test_browser_request_disabled_in_native_config_stops_before_log_snapshot(self):
         (self.config / 'awstats.example.test.conf').write_text('AllowToUpdateStatsFromBrowser=0\n', encoding='utf-8')
@@ -421,6 +462,8 @@ class Publication(unittest.TestCase):
             with self.assertRaises(OSError):self.run_publisher()
         self.assertEqual((self.web/'current').resolve(),self.generation)
         self.assertEqual((self.generation/'example.test/2026-10/awstats.example.test.html').read_text(),self.report)
+        self.assertEqual(set((self.web / 'generations').iterdir()), {self.generation})
+        self.assertEqual(list(self.web.glob('.current-*')), [])
 
 
 if __name__ == '__main__':

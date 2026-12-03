@@ -14,24 +14,27 @@ import subprocess
 MONTHS = b'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
 MONTH_NUMBERS = dict(zip(MONTHS, range(1, 13)))
 LINE = re.compile(
-    rb'^(?P<host>\S+) (?P<ident>\S+) (?P<user>\S+) '
+    rb'(?P<host>\S+) (?P<ident>\S+) (?P<user>\S+) '
     rb'\[(?P<day>\d{2})/(?P<month>[A-Za-z]{3})/(?P<year>\d{4}):'
     rb'(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2}) '
     rb'(?P<sign>[+-])(?P<tzhour>\d{2})(?P<tzminute>\d{2})\] '
     rb'(?P<request>"(?:[^"\\]|\\.)*") (?P<status>\d{3}) '
-    rb'(?P<size>\d+|-)(?P<tail>.*)$'
+    rb'(?P<size>\d+|-)(?P<tail>.*)'
 )
-COMBINED = re.compile(rb'^ ("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")\s*$')
-CONNECTION = re.compile(rb'^(?P<classic> (?:"(?:[^"\\]|\\.)*" ){1}"(?:[^"\\]|\\.)*")'
+COMBINED = re.compile(rb' ("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")\s*')
+CONNECTION = re.compile(rb'(?P<classic> (?:"(?:[^"\\]|\\.)*" ){1}"(?:[^"\\]|\\.)*")'
                         rb' VSTATS2 (?P<port>[0-9]{1,5}) (?P<keepalive>[0-9]{1,7})'
                         rb' "(?P<site>(?:[^"\\]|\\.){0,128})" "(?P<mode>(?:[^"\\]|\\.){0,128})"'
-                        rb' "(?P<dest>(?:[^"\\]|\\.){0,128})" "(?P<platform>(?:[^"\\]|\\.){0,128})"\s*$')
+                        rb' "(?P<dest>(?:[^"\\]|\\.){0,128})" "(?P<platform>(?:[^"\\]|\\.){0,128})"\s*')
 ROTATION = re.compile(r'-\d{8}(?:\.gz)?$')
 BASE_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
 APACHE_RECORD_START = re.compile(rb'^\S+ \S+ \S+ \[')
 INTERRUPTED_WRITE_BLOCK = 4096
 TIMESTAMP_WITNESS = b'01/Jan/2000:00:00:00 +0000'
-COMBINED_WITNESS = b'] "-" 200 0 "-" "-" VSTATS2 1 0 "-" "-" "-" "-"'
+COMMON_WITNESS = b'] "-" 200 0'
+COMBINED_WITNESS = COMMON_WITNESS + b' "-" "-" VSTATS2 1 0 "-" "-" "-" "-"'
+NONSPACE_RUN = re.compile(rb'\S+')
+WHITESPACE = re.compile(rb'\s*')
 
 
 def record_epoch(match):
@@ -48,6 +51,14 @@ def record_epoch(match):
     return calendar.timegm(local.timetuple()) - offset
 
 
+def connection_counters(match):
+    port = int(match['port'])
+    keepalive = int(match['keepalive'])
+    if not 1 <= port <= 65535 or keepalive > 1000000:
+        raise ValueError('invalid connection counters')
+    return port, keepalive
+
+
 def normalize(line, with_fields=False):
     line = line.rstrip(b'\r\n')
     match = LINE.fullmatch(line)
@@ -57,9 +68,7 @@ def normalize(line, with_fields=False):
     connection = None
     extra = CONNECTION.fullmatch(tail)
     if extra:
-        port, keepalive = int(extra.group('port')), int(extra.group('keepalive'))
-        if not 1 <= port <= 65535 or keepalive > 1000000:
-            raise ValueError('invalid connection counters')
+        port, keepalive = connection_counters(extra)
         connection = {'remote_port': port, 'keepalive': keepalive}
         enums = {'site': ('none', 'same-origin', 'same-site', 'cross-site'),
                  'mode': ('navigate', 'same-origin', 'no-cors', 'cors', 'websocket'),
@@ -96,9 +105,14 @@ def normalize(line, with_fields=False):
     return (epoch, result, kind, connection) if with_fields else (epoch, result, kind)
 
 
-def parse_combined_recovery(line, match):
-    tail = match['tail']
-    if not (COMBINED.fullmatch(tail) or CONNECTION.fullmatch(tail)):
+def matches_recovery_tail(tail, source_format):
+    if source_format == 'common':
+        return not tail.strip()
+    return COMBINED.fullmatch(tail) is not None or CONNECTION.fullmatch(tail) is not None
+
+
+def parse_recovery_record(line, match, source_format):
+    if not matches_recovery_tail(match['tail'], source_format):
         return None
     try:
         result = normalize(line, with_fields=True)
@@ -110,28 +124,89 @@ def parse_combined_recovery(line, match):
         return None
 
 
-def can_complete_predecessor(prefix):
+def can_complete_predecessor(prefix, source_format):
     """Prove the prefix can form a valid record without emitting invented data."""
     header = APACHE_RECORD_START.match(prefix)
     if not header:
         return False
     stamp, closed, _ = prefix[header.end():].partition(b']')
+    witness = COMMON_WITNESS if source_format == 'common' else COMBINED_WITNESS
     if closed:
-        endings = (COMBINED_WITNESS[i:] for i in range(1, len(COMBINED_WITNESS)))
+        endings = (witness[i:] for i in range(1, len(witness)))
     elif len(stamp) <= len(TIMESTAMP_WITNESS):
-        endings = (TIMESTAMP_WITNESS[len(stamp):] + COMBINED_WITNESS,)
+        endings = (TIMESTAMP_WITNESS[len(stamp):] + witness,)
     else:
         return False
     for ending in endings:
         candidate = prefix + ending
         match = LINE.fullmatch(candidate)
-        if match and parse_combined_recovery(candidate, match) is not None:
+        if match and parse_recovery_record(candidate, match, source_format) is not None:
             return True
     return False
 
 
-def recover_interrupted_write(line, offset, block_size):
-    """Recover a combined record at the next evidenced short-write boundary."""
+def numeric_ip_address(host):
+    try:
+        ipaddress.ip_address(host.decode('ascii'))
+    except ValueError:
+        return False
+    return True
+
+
+def complete_recovery_prefix(match, source_format):
+    if match is None:
+        return False
+    tail = match['tail']
+    return matches_recovery_tail(tail, 'combined') or (
+        source_format == 'common' and matches_recovery_tail(tail, 'common'))
+
+
+def matches_competing_record(line, start, end):
+    """Check another reading of the same bytes without copying its suffix."""
+    match = LINE.fullmatch(line, start, end)
+    if match is None:
+        return False
+
+    tail = match.start('tail')
+    try:
+        extra = CONNECTION.fullmatch(line, tail, end)
+        if extra is not None:
+            connection_counters(extra)
+        elif not (WHITESPACE.fullmatch(line, tail, end) or
+                  COMBINED.fullmatch(line, tail, end)):
+            return False
+        # The recovery rules also validate timestamps on statistics requests.
+        datetime.datetime.utcfromtimestamp(record_epoch(match))
+    except (ValueError, OverflowError):
+        return False
+    return True
+
+
+def has_competing_start(line, split, end):
+    # The selected predecessor can be completed. Any shorter prefix can too,
+    # and prepending a non-space byte to the selected host leaves its parse valid.
+    if not line[split - 1:split].isspace():
+        return True
+
+    # Starting one byte into the host leaves a nonempty host. If consuming
+    # that byte makes the predecessor impossible, no later start can work.
+    extended = line[:split + 1]
+    if (complete_recovery_prefix(LINE.fullmatch(extended), 'common') or
+            can_complete_predecessor(extended, 'common') or
+            can_complete_predecessor(extended, 'combined')):
+        return True
+
+    # Starts within one non-space run share all fields after the host.
+    # Skip offset zero because the ordinary parse already refused the row.
+    for run in NONSPACE_RUN.finditer(line, 0, split):
+        start = run.start()
+        if start and matches_competing_record(line, start, end):
+            return True
+    return False
+
+
+def check_interrupted_write(line, offset, block_size, source_format):
+    """Return a viable short-write candidate and whether its start is ambiguous."""
     if block_size != INTERRUPTED_WRITE_BLOCK:
         return None
     split = block_size - offset % block_size
@@ -139,20 +214,26 @@ def recover_interrupted_write(line, offset, block_size):
         return None
     prefix, suffix = line[:split], line[split:]
     earlier = LINE.fullmatch(prefix)
-    if earlier and (COMBINED.fullmatch(earlier['tail']) or CONNECTION.fullmatch(earlier['tail'])):
+    common_shaped = earlier is not None and not earlier['tail'].strip()
+    if complete_recovery_prefix(earlier, source_format):
         return None
     later = LINE.fullmatch(suffix.rstrip(b'\r\n'))
-    if not later:
+    if not later or not numeric_ip_address(later['host']):
         return None
-    try:
-        ipaddress.ip_address(later['host'].decode('ascii'))
-    except ValueError:
+    recovered = parse_recovery_record(suffix, later, source_format)
+    if recovered is None or not can_complete_predecessor(prefix, source_format):
         return None
-    recovered = parse_combined_recovery(suffix, later)
-    if recovered is None or not can_complete_predecessor(prefix):
+    if source_format == 'common' and b'%' in later['host']:
         return None
-    common_shaped = earlier is not None and not earlier['tail'].strip()
-    return recovered, offset + split, common_shaped
+    return recovered, offset + split, common_shaped, has_competing_start(line, split, split + later.end())
+
+
+def recover_interrupted_write(line, offset, block_size, source_format='combined'):
+    """Recover an unambiguous record at the next short-write boundary."""
+    candidate = check_interrupted_write(line, offset, block_size, source_format)
+    if candidate is None or candidate[3]:
+        return None
+    return candidate[:3]
 
 
 def confirms_no_common(stream, limit):
@@ -218,9 +299,9 @@ def build_snapshot(log_root, bases, work, source_metadata=None):
     sorted_path = os.path.join(work, 'sorted.tsv')
     output_path = os.path.join(work, 'access.log')
     evidence = {'rows': 0, 'accepted': 0, 'common': 0, 'combined': 0,
-                'statistics_requests': 0, 'rejected': 0, 'partial_lines': 0,
+                'statistics_requests': 0, 'rejected': 0, 'ambiguous_rejections': 0, 'partial_lines': 0,
                 'recovered_records': 0, 'recoveries': [],
-                'rejections': [], 'files': [], 'months': [], 'timezone': 'UTC'}
+                'rejections': [], 'ambiguities': [], 'files': [], 'months': [], 'timezone': 'UTC'}
     months = set()
     observability = {}
     source_metadata = source_metadata or {}
@@ -242,7 +323,8 @@ def build_snapshot(log_root, bases, work, source_metadata=None):
                                           'device': actual.st_dev, 'inode': actual.st_ino})
                 stream = gzip.GzipFile(fileobj=raw) if path.endswith('.gz') else raw
                 limit = None if path.endswith('.gz') else actual.st_size
-                recovery_enabled = limit is not None and ('format' not in declared or declared['format'] == 'combined')
+                source_format = declared.get('format', 'combined')
+                recovery_enabled = limit is not None and source_format in ('combined', 'common')
                 combined_source = None
                 while limit is None or stream.tell() < limit:
                     remaining = -1 if limit is None else limit - stream.tell()
@@ -259,19 +341,23 @@ def build_snapshot(log_root, bases, work, source_metadata=None):
                         end = stream.tell()
                         recovery = None
                         if recovery_enabled:
-                            recovery = recover_interrupted_write(line, end - len(line), actual.st_blksize)
+                            recovery = check_interrupted_write(line, end - len(line), actual.st_blksize, source_format)
                         if recovery is not None and recovery[2]:
                             if combined_source is None:
                                 combined_source = declared.get('format') == 'combined' and confirms_no_common(stream, limit)
                             if not combined_source:
                                 recovery = None
-                        if recovery is None:
+                        if recovery is None or recovery[3]:
                             evidence['rejected'] += 1
-                            if len(evidence['rejections']) < 20:
-                                evidence['rejections'].append({'path': path,
-                                    'source_offset': end, 'reason': str(exc)})
+                            if recovery is None:
+                                samples, reason = evidence['rejections'], str(exc)
+                            else:
+                                evidence['ambiguous_rejections'] += 1
+                                samples, reason = evidence['ambiguities'], 'competing valid Apache record start'
+                            if len(samples) < 20:
+                                samples.append({'path': path, 'source_offset': end, 'reason': reason})
                             continue
-                        (epoch, normalized, kind, connection), record_offset, _ = recovery
+                        (epoch, normalized, kind, connection), record_offset, _, _ = recovery
                         evidence['recovered_records'] += 1
                         if len(evidence['recoveries']) < 20:
                             evidence['recoveries'].append({'path': path,
