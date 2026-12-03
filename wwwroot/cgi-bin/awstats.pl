@@ -5766,6 +5766,7 @@ sub Read_History_With_TmpUpdate {
 	my $withupdate = shift || 0;
 	my $withpurge  = shift || 0;
 	my $part       = shift || '';
+	my %unknown_country_from_history;
 
 	my ( $date, $filedate ) = ( '', '' );
 	if ( $DatabaseBreak eq 'month' ) {
@@ -6900,6 +6901,8 @@ sub Read_History_With_TmpUpdate {
 									country_name => uc($field[4]),
                                     display      => join(' ', map { ucfirst($_) } split(/_/, lc($field[0]))),
 								};
+							} elsif ($withupdate && defined $field[4] && $field[4] eq '--') {
+								$unknown_country_from_history{$field[0]} = $field[4];
 							}
 						}
 					}
@@ -6918,7 +6921,7 @@ sub Read_History_With_TmpUpdate {
 				}
 				delete $SectionsToLoad{'domain'};
 				if ($SectionsToSave{'domain'}) {
-					Save_History('domain', $year, $month, $date);
+					Save_History('domain', $year, $month, $date, 0, 0, 0, \%unknown_country_from_history);
 					delete $SectionsToSave{'domain'};
 					if ($withpurge) {
 						%_domener_p = ();
@@ -8156,7 +8159,7 @@ sub Read_History_With_TmpUpdate {
 		debug(" Check and write all unwrote sections: " . join(',', keys %SectionsToSave), 2);
 	}
 	foreach my $key (sort { $SectionsToSave{$a} <=> $SectionsToSave{$b} } keys %SectionsToSave) {
-		Save_History("$key", $year, $month, $date, $lastlinenb, $lastlineoffset, $lastlinechecksum);
+		Save_History("$key", $year, $month, $date, $lastlinenb, $lastlineoffset, $lastlinechecksum, \%unknown_country_from_history);
 	}
 	%SectionsToSave = ();
 
@@ -8240,6 +8243,7 @@ sub Read_History_With_TmpUpdate {
 # Parameters:   sectiontosave - Section name (header, general, time, visitor, etc.)
 #               year, month, breakdate - Date context for the data
 #               [lastlinenb, lastlineoffset, lastlinechecksum] - Line tracking
+#               [unknown_country_from_history] - Saved country markers for domain rows
 # Input:        HISTORYTMP (open filehandle), global data structures (%_host_h, 
 #               %_url_p, %_session, etc.), $VERSION, current timestamp
 # Output:       Writes section data to HISTORYTMP filehandle, updates %PosInFile
@@ -8278,6 +8282,7 @@ sub Save_History {
 	my $lastlinenb       = shift || 0;
 	my $lastlineoffset   = shift || 0;
 	my $lastlinechecksum = shift || 0;
+	my $unknown_country_from_history = shift;
 	# This happens for migrate
 	if ( !$lastlinenb ) {
 		$lastlinenb       = $LastLineNumber;
@@ -8582,7 +8587,9 @@ sub Save_History {
 			$keysinkeylist{$_} = 1;
 			my $page  = $_domener_p{$_} || 0;
 			my $bytes = $_domener_k{$_} || 0;
-			my $code  = $TmpDomainFullLocation{lc($_)} ? ($TmpDomainFullLocation{lc($_)}->{code} || '') : '';
+			my $location = $TmpDomainFullLocation{lc($_)};
+			my $code = ($location && $location->{code})
+			  || ($unknown_country_from_history && $unknown_country_from_history->{$_}) || '';
 			print HISTORYTMP "${xmlrb}$_${xmlrs}$page${xmlrs}$_domener_h{$_}${xmlrs}$bytes${xmlrs}$code${xmlre}\n";
 		}
 		# ||0 could be commented to reduce history file size
@@ -8590,7 +8597,9 @@ sub Save_History {
 			if ( $keysinkeylist{$_} ) { next; }
 			my $page  = $_domener_p{$_} || 0;
 			my $bytes = $_domener_k{$_} || 0;
-			my $code  = $TmpDomainFullLocation{lc($_)} ? ($TmpDomainFullLocation{lc($_)}->{code} || '') : '';
+			my $location = $TmpDomainFullLocation{lc($_)};
+			my $code = ($location && $location->{code})
+			  || ($unknown_country_from_history && $unknown_country_from_history->{$_}) || '';
 			print HISTORYTMP "${xmlrb}$_${xmlrs}$page${xmlrs}$_domener_h{$_}${xmlrs}$bytes${xmlrs}$code${xmlre}\n";
 		}
 		print HISTORYTMP "${xmleb}END_DOMAIN${xmlee}\n";
