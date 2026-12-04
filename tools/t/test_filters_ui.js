@@ -70,6 +70,9 @@ async function runFiltersUi(fixture) {
     const values=()=>Object.fromEntries(inputs().map(n=>[n.dataset.filter,n.checked]));
     assert(inputs().length===catalogue.components.length,mode+': each component must occur once');
     assert(catalogue.components.every(c=>values()[c.key]===(mode==='unmanaged'?fixture.profile.filters:expectedInitial)[c.key]),mode+': load changed a choice');
+    const nativeLevel=get('native-level');
+    assert(nativeLevel.children.map(option=>option.value).join(',')==='1,2',mode+': duplicate native crawler level');
+    assert(Number(nativeLevel.value)===(profile.native_level===3?2:profile.native_level),mode+': current native crawler level');
     const main=get('filter-list');
     const parameterKeys=document.querySelectorAll('[data-rule]').map(n=>n.dataset.rule+'/'+n.dataset.key);
     assert(new Set(parameterKeys).size===parameterKeys.length,mode+': duplicate shared parameters');
@@ -129,6 +132,13 @@ async function runFiltersUi(fixture) {
       const before=clone(values());emit(get('save-settings'),'click');await settle();
       assert(posts.length===1&&posts[0].url.endsWith('/save'),mode+': expected one pending save');
       assert(JSON.stringify(posts[0].body.profile.filters)===JSON.stringify(Object.fromEntries(Object.keys(fixture.profile.filters).map(key=>[key,before[key]]))),mode+': save changed choices');
+      assert(posts[0].body.profile.native_level===profile.native_level,mode+': save changed the stored native crawler level');
+      if(mode==='editable'){
+        nativeLevel.value='1';emit(nativeLevel,'change');emit(get('save-settings'),'click');await settle();
+        assert(posts.length===2&&posts[1].body.profile.native_level===1,mode+': Standard did not save');
+        nativeLevel.value='2';emit(nativeLevel,'change');emit(get('save-settings'),'click');await settle();
+        assert(posts.length===3&&posts[2].body.profile.native_level===2,mode+': Expanded did not save');
+      }
       assert(familyInput().indeterminate,mode+': mixed state lost after refresh');
       if(aggressive)assert(posts[0].body.profile.classifier.scheduled_automation.aggressive_comparison===1,mode+': comparison switch serialization');
       assert(documentHandlers.keydown.length===1&&documentHandlers.pointerdown.length===1,mode+': refresh leaked document listeners');

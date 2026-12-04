@@ -10,6 +10,7 @@
   let catalogue, names, activeHelp = null, helpSerial = 0;
   let filterInputs = new Map(), familyInputs = [];
   function structuredCopy(v) { return JSON.parse(JSON.stringify(v)); }
+  function nativeLevelOption(level) { return level === 3 ? 2 : level; }
   function readCatalogue() {
     catalogue = state.filter_catalogue;
     names = Object.fromEntries(catalogue.components.map(row => [row.key, [row.label, row.summary]]));
@@ -163,16 +164,21 @@
     $('ip-policy-title').textContent=ip.label;$('ip-policy-description').textContent=ip.summary;
     $('ip-policy-help').replaceChildren(help(ip.label,ip.help));$('ip-policy').checked=profile.exclude_automated_ips;
     $('native-level-label').textContent=native.label;$('native-level-description').textContent=native.summary;
-    $('native-level-help').replaceChildren(help(native.label,native.help));$('native-level').replaceChildren();
-    for(const option of native.options){const nodeOption=node('option',option.label);nodeOption.value=String(option.value);$('native-level').append(nodeOption);}
-    $('native-level').value=profile.native_level;updateFamilies();
+    $('native-level-help').replaceChildren(help(native.label,native.help));
+    const nativeLevel=$('native-level');nativeLevel.replaceChildren();
+    for(const option of native.options.filter(option=>option.value!==3)){
+      const nodeOption=node('option',option.label);nodeOption.value=String(option.value);nativeLevel.append(nodeOption);
+    }
+    nativeLevel.value=String(nativeLevelOption(profile.native_level));updateFamilies();
     const periods=$('period-status');periods.replaceChildren();const table=node('table'),heading=node('tr');heading.append(node('th','UTC month'));Object.values(names).forEach(n=>heading.append(node('th',n[0])));table.append(heading);for(const month of Object.keys(state.effective_by_month||{}).sort().reverse()){const row=node('tr');row.append(node('td',month));Object.keys(names).forEach(key=>row.append(node('td',state.effective_by_month[month][key]||'Not recorded')));table.append(row);}periods.append(table);
     drawExceptions();drawCoverage(state.coverage);authorization();drawLinks();drawJobs(state.jobs||[]);drawCurrentImpact();
   }
   function collect() {
     const result=structuredCopy(profile);
     document.querySelectorAll('[data-filter]').forEach(input=>result.filters[input.dataset.filter]=input.checked);
-    result.exclude_automated_ips=$('ip-policy').checked;result.native_level=Number($('native-level').value);
+    result.exclude_automated_ips=$('ip-policy').checked;
+    const nativeOption=Number($('native-level').value);
+    if(nativeOption!==nativeLevelOption(profile.native_level))result.native_level=nativeOption;
     document.querySelectorAll('[data-rule]').forEach(input=>result.classifier[input.dataset.rule][input.dataset.key]=input.dataset.switch?Number(input.checked):input.dataset.array?input.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean):Number(input.value));
     return result;
   }
