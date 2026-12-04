@@ -183,10 +183,9 @@ FILTER_POLICIES = {
     'ip_policy': dict(label='Exclude other requests from IPs with eligible behavior evidence',
                       summary='Extends qualifying evidence to the same website, address and UTC month.'),
     'native_level': dict(label='Native crawler detection level',
-        summary='Extended legacy tables also match ordinary Windows desktop browsers.',
-        help='Level 1 uses the common and generic signature lists. Levels 2 and 3 also use the extended list; this release defines no third list, so their signature coverage is the same. At level 2 or higher, a desktop user agent containing Windows NT 10.0 is classified as a robot/non-viewed, except for the existing download-file exemption. Microsoft Edge on Windows is an example. The extended list also includes Edge below 100 and MSIE patterns. These signatures do not prove automation.',
-        options=[dict(value=1, label='1 — common and generic'), dict(value=2, label='2 — extended'),
-                 dict(value=3, label='3 — extended (same tables as 2)')]),
+        summary='Expanded adds signatures that can count ordinary Windows browsers as crawlers.',
+        help='When Native crawler signatures is enabled, Standard uses common and generic signatures. Expanded adds the extended list, which matches desktop user agents containing Windows NT 10.0, including Microsoft Edge on Windows. Matching requests count as non-viewed traffic, with the native download exemption. Saved level 3 profiles use the same rules as Expanded.',
+        options=[dict(value=1, label='1 — Standard'), dict(value=2, label='2 — Expanded')]),
     'aggressive_comparison': dict(label='Include phase-linked candidates in the optional comparison only',
         summary='Adds weaker shared-phase candidates to the separate inferred comparison.',
         help='Adds phase-linked cohort candidates to the optional inferred/aggressive comparison. Shared browser claims and calendar phases can include unrelated users. This switch never changes default report totals; the comparison is explicitly unverified.')}

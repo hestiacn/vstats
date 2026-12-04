@@ -104,11 +104,12 @@ Question-mark help works on hover, keyboard focus or tap, including read-only
 pages; Escape dismisses it without changing a setting. Parameter descriptions
 give the units and the evidence each threshold bounds.
 
-Native detection level 1 uses the common and generic tables. Levels 2 and 3 add
-the same extended table. That inherited table matches desktop Windows NT 10.0
-user agents, including Microsoft Edge on Windows, as robots/non-viewed apart
-from the native download-file exemption. These signatures do not prove bot
-identity. Choose the native level with that limitation in mind.
+Standard native detection (level 1) uses the common and generic crawler
+signatures. Expanded (level 2) adds the extended list. It can count ordinary
+desktop Windows NT 10.0 user agents, including Microsoft Edge on Windows, as
+non-viewed traffic, with the native download exemption. Choose Standard to
+avoid those extra browser matches. Existing level 3 profiles display Expanded
+because both levels load the same signatures.
 
 The filtering PR and its detector extension are intended to ship together as
 one feature. There is no upgrade path between their incomplete, unmerged draft
