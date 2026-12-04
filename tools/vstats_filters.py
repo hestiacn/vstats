@@ -19,6 +19,8 @@ import stat
 import subprocess
 import tempfile
 
+from automation_analysis import LOGIN_BURST_DEFAULT_ENABLED
+
 # Display metadata has one owner. Detector identifiers remain owned by their
 # classifiers; these descriptions never decide whether a request is excluded.
 CORPUS_PROVENANCE_HELP = (' Needs a known website, a trustworthy source for the client address and an observed or explicitly empty user-agent field. Without these, this rule abstains.')
@@ -40,6 +42,7 @@ FILTER_CATALOGUE = [
          summary='Many content paths and missing resources in a short window.',
          help='Looks for rapid requests across distinct content paths together with the configured volume of missing responses. Browser rotation is not required. The thresholds are heuristics, not a measured probability of automation.'),
     dict(key='distributed_login', label='Distributed login probing', family='probing_and_scanning', section='distributed_login', ip_policy='yes',
+         parameter_help={'burst_enabled': 'Short login bursts are enabled by default when the filter is enabled and both path lists are configured. Use 0 to disable burst analysis. Matching POSTs affect only their own requests.'},
          summary='Corroborated login probing across multiple sources.',
          help='Requires corroborated login POST activity across sources, browser/platform diversity and shared agent claims on configured login and administration paths. Coherent same-browser POST-to-GET flows are protected. Both path lists are required. A shared browser string or a single login attempt is insufficient.')]
 
@@ -311,6 +314,7 @@ def classifier_config(raw, app, perl):
 
 def defaults(app, perl, current=None):
     classifier = classifier_config({'schema_version': 1, 'exclude': ['suspected_automation']}, app, perl)
+    classifier['distributed_login']['burst_enabled'] = LOGIN_BURST_DEFAULT_ENABLED
     if current:
         current = validate_profile(current, app, perl)
         # Keep explicitly configured endpoint lists when resetting other options.
@@ -374,6 +378,9 @@ def validate_profile(value, app, perl):
             (not isinstance(cfg[key], dict) or not set(value) <= set(cfg[key]))
             for key, value in reference.items())):
         raise ValueError('Invalid rule configuration')
+    distributed = cfg['distributed_login']
+    omitted = 'burst_enabled' not in distributed
+    distributed.setdefault('burst_enabled', 0)
     cfg['exclude'] = ['suspected_automation']
     cfg['behavior_include'] = sorted(ids)
     for rule in RULES:
@@ -401,6 +408,9 @@ def validate_profile(value, app, perl):
     if micro_probe_unready(cfg['wp_micro_probe']):
         cfg['wp_micro_probe']['enabled'] = 0
     p['classifier'] = classifier_config(cfg, app, perl)
+    if omitted:
+        # Older queued profiles must retain their canonical identity.
+        del p['classifier']['distributed_login']['burst_enabled']
     p['exceptions'].sort(key=lambda e: e['request_id'])
     return p
 
@@ -601,16 +611,17 @@ class Control:
     def state_for(self, site):
         manifest = self.current()
         data = copy.deepcopy(manifest['profiles'][site])
-        for profile in (data.get('applied'), data.get('default_profile')):
-            if profile is not None:
-                validate_profile(profile, self.settings['app'], self.settings['perl'])
+        draft = self.state / 'drafts' / (site + '.json')
+        data['pending'] = read_json(draft) if draft.exists() else None
+        profiles = [profile for profile in (data.get('applied'), data.get('default_profile')) if profile is not None]
+        if data['pending'] is not None:
+            profiles.append(data['pending']['profile'])
+        for profile in profiles:
+            validate_profile(profile, self.app, self.perl)
+            profile['classifier']['distributed_login'].setdefault('burst_enabled', LOGIN_BURST_DEFAULT_ENABLED)
         data.update(generation=manifest['generation'], generated_utc=manifest['generated_utc'], site=site)
         data['filter_catalogue'] = filter_catalogue()
         data['browser_access'] = public_browser_policy(self.policy(site))
-        draft = self.state / 'drafts' / (site + '.json')
-        data['pending'] = read_json(draft) if draft.exists() else None
-        if data['pending'] is not None:
-            validate_profile(data['pending']['profile'], self.settings['app'], self.settings['perl'])
         data['jobs'] = self.jobs(site)
         return data
 
@@ -687,6 +698,7 @@ class Control:
             profile = body.get('profile')
         profile = validate_profile(profile, self.app, self.perl)
         if action in ['save', 'reset', 'restore']:
+            profile['classifier']['distributed_login'].setdefault('burst_enabled', LOGIN_BURST_DEFAULT_ENABLED)
             result = {'profile': profile, 'actor': user['name'], 'saved_utc': utcnow(),
                       'based_on_generation': current['generation']}
             atomic_json(draft_path, result, mode=0o640)

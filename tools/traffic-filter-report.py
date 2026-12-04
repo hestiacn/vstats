@@ -23,6 +23,10 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from automation_analysis import RULES as CORPUS_RULES, prepare as prepare_automation, apply_report as apply_automation
+from automation_analysis import (
+    LOGIN_BURST_MAX_RESPONSE_BYTES, LOGIN_BURST_MIN_SOURCES, LOGIN_BURST_SECONDS,
+    LOGIN_BURST_SINGLETON_PERCENT, LOGIN_BURST_VARIANT, LoginBursts, login_burst_enabled,
+)
 RECORD = re.compile(rb'^\S+ \S+ \S+ \[[^\]]+\] "((?:[^"\\]|\\.)*)" ([1-5][0-9]{2}) ([0-9]+|-) ')
 CLAIM = re.compile(r'(?:^|[^A-Za-z0-9])((?:Chrome|CriOS|Firefox|FxiOS|Safari|Edg|OPR|Opera)/[0-9][0-9.]{0,31})', re.I | re.A)
 EVIDENCE_CLASSES = ('service_discovery', 'operator_associated', 'historical_operator') + CORPUS_RULES
@@ -77,6 +81,43 @@ def validate_distributed_witness(proof):
     if (not proof['from'] <= proof['sequence_post_timestamp'] <= proof['sequence_follow_timestamp'] <= proof['until'] or
             proof['sequence_post_request_id'] == proof['sequence_follow_request_id']):
         raise RuntimeError('Invalid distributed-login follow-up evidence')
+
+
+def validate_request_login_witness(record, proof):
+    if 'variant' not in proof:
+        validate_distributed_witness(proof)
+        return
+    keys = ('grid_start', 'from', 'until', 'response_body_bytes', 'considered_sources', 'singleton_sources',
+            'distinct_sources', 'distinct_user_agents', 'distinct_platforms', 'shared_user_agents')
+    if proof['variant'] != LOGIN_BURST_VARIANT or any(type(proof.get(key)) is not int for key in keys):
+        raise RuntimeError('Invalid distributed-login burst evidence')
+    thresholds = proof.get('thresholds')
+    expected = ('sources', 'user_agents', 'platforms', 'singleton_percent')
+    if (not isinstance(thresholds, dict) or set(thresholds) != set(expected) or
+            any(type(thresholds[k]) is not int for k in expected)):
+        raise RuntimeError('Invalid distributed-login burst thresholds')
+    start = proof['grid_start']
+    if (start < -(LOGIN_BURST_SECONDS // 2) or start % (LOGIN_BURST_SECONDS // 2) or
+            not start <= proof['from'] <= record['timestamp'] <= proof['until'] < start + LOGIN_BURST_SECONDS or
+            not 0 <= proof['from'] <= proof['until'] <= 4102444800):
+        raise RuntimeError('Distributed-login burst does not cover the request')
+    members = proof['distinct_sources']
+    singletons = proof['singleton_sources']
+    agents = proof['distinct_user_agents']
+    if (not LOGIN_BURST_MIN_SOURCES <= thresholds['sources'] <= members <= singletons <= proof['considered_sources'] or
+            thresholds['singleton_percent'] != LOGIN_BURST_SINGLETON_PERCENT or
+            100 * singletons < thresholds['singleton_percent'] * proof['considered_sources'] or
+            not 2 <= thresholds['user_agents'] <= agents <= members or
+            not 2 <= thresholds['platforms'] <= proof['distinct_platforms'] <= min(5, agents) or
+            not 1 <= proof['shared_user_agents'] <= min(agents, members - agents)):
+        raise RuntimeError('Inconsistent distributed-login burst counts')
+    campaign = proof.get('campaign_id')
+    if (not 1 <= proof['response_body_bytes'] <= LOGIN_BURST_MAX_RESPONSE_BYTES or
+            record.get('method') != 'POST' or record.get('status') != 200 or
+            proof.get('member_request_id') != record['request_id'] or
+            not isinstance(campaign, str) or not re.fullmatch(r'[0-9a-f]{64}', campaign) or
+            ('response_body_bytes' in record and proof['response_body_bytes'] != record['response_body_bytes'])):
+        raise RuntimeError('Distributed-login burst does not match the recorded POST')
 
 
 def validate_rotation_witness(proof):
@@ -179,6 +220,10 @@ def witness_text(label, proof):
     if label in ('HEAD path sweeps', 'Sensitive-file probing', 'WordPress enumeration', 'WordPress query probing', 'Backdoor path probing', 'Protocol endpoint discovery'):
         validate_scan_witness(label, proof)
     if label == 'Distributed login probing':
+        if proof.get('variant') == LOGIN_BURST_VARIANT:
+            return ('Short login burst: {distinct_sources} single-POST sources, {distinct_user_agents} browser claims, '
+                    '{distinct_platforms} platform claims and {shared_user_agents} shared claims in {seconds} seconds. '
+                    'Request-only evidence.').format(seconds=proof['until'] - proof['from'], **proof)
         validate_distributed_witness(proof)
         return (('Campaign: {requests} requests from {distinct_sources} sources; {post_requests} login POSTs; '
                  '{distinct_user_agents} POST user agents; {distinct_platforms} POST platforms. '
@@ -243,7 +288,7 @@ def rule_evidence(record):
         if not proof or not proof['from'] <= record['timestamp'] <= proof['until']:
             raise RuntimeError('Review lacks a covering rule witness')
         if label == 'Distributed login probing':
-            validate_distributed_witness(proof)
+            validate_request_login_witness(record, proof)
         if label == 'Login browser rotation':
             validate_rotation_witness(proof)
         if label in ('HEAD path sweeps', 'Sensitive-file probing', 'WordPress enumeration', 'WordPress query probing', 'Backdoor path probing', 'Protocol endpoint discovery'):
@@ -283,6 +328,8 @@ def rule_evidence(record):
             if item['rule'] not in ('Broad path probing', 'Endpoint probing', 'Rapid content-path probing', 'Distributed login probing', 'Login browser rotation', 'HEAD path sweeps', 'Sensitive-file probing', 'WordPress enumeration') or not proof['from'] <= evidence['trigger_timestamp'] <= proof['until']:
                 raise RuntimeError('IP trigger lacks a covering rule witness')
             if item['rule'] == 'Distributed login probing':
+                if 'variant' in proof:
+                    raise RuntimeError('Request-only distributed-login evidence cannot expand by IP')
                 validate_distributed_witness(proof)
             if item['rule'] == 'Login browser rotation':
                 validate_rotation_witness(proof)
@@ -348,6 +395,20 @@ def physical_records(raw):
             break
         logical = line[:-1] if terminated and line.endswith(b'\r') else line
         yield offset + 1, logical, line + (b'\n' if terminated else b'')
+
+
+def verified_login_body_sizes(raw, records, login_paths):
+    candidates = {entry['line_index']: entry['request_id'] for entry in records
+                  if entry.get('method') == 'POST' and entry.get('status') == 200 and
+                  entry.get('normalized_target') in login_paths}
+    sizes = {}
+    for index, logical, _ in physical_records(raw if candidates else b''):
+        if index not in candidates or digest(logical) != candidates[index]:
+            continue
+        match = RECORD.match(logical)
+        if match and match[2] == b'200' and re.fullmatch(rb'[1-9][0-9]{0,14}', match[3]):
+            sizes[index] = int(match[3])
+    return sizes
 
 
 def filtered_bytes(raw, omitted, input_sha256):
@@ -431,7 +492,7 @@ def campaign_summary(groups, record, cap):
     if not record.get('distributed_login_flagged'):
         return
     proof = record['distributed_login_evidence']
-    validate_distributed_witness(proof)
+    validate_request_login_witness(record, proof)
     key = (record['source_month'], proof['campaign_id'], record['source_key'])
     if key not in groups:
         if len(groups) >= cap:
@@ -600,6 +661,7 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
             raise ValueError('Daily input must be a regular file')
     validated = validated_configuration(raw_config, perl)
     cfg, window = validated['config'], validated['window_seconds']
+    login_bursts = LoginBursts(cfg) if login_burst_enabled(cfg) else None
     day_paths = {path.stem: path for path in days}
     output.mkdir(mode=0o700)
     for name in ['filtered', 'request-filtered', 'excluded', 'request-excluded', 'retrospective-filtered', 'reports', 'classification', 'review', 'context'] + \
@@ -642,6 +704,8 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
                         'kept_log_bytes': size, 'removed_log_bytes': 0, 'input_records': rows,
                         'excluded_records': 0, 'kept_records': rows}
             missing = day[:7] in unavailable_months
+            if login_bursts is not None:
+                login_bursts.add_day(day, (), {}, complete=not missing and not size)
             totals['lines_total'] += rows
             if missing:
                 totals['unclassified_due_to_limits'] += rows
@@ -719,6 +783,7 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
             witnesses = [(label, proof) for label, proof in witnesses
                          if label not in ('WordPress query probing', 'Backdoor path probing', 'Protocol endpoint discovery',
                                           'Service-manifest discovery', 'Operator association', 'Retrospective operator inference') and
+                         (label != 'Distributed login probing' or 'variant' not in proof) and
                          (label != 'Login browser rotation' or proof['ip_expansion_eligible'])]
             if not witnesses:
                 raise RuntimeError('IP expansion lacks an eligible rule witness')
@@ -733,6 +798,11 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
                 triggers[key] = trigger
             if len(triggers) > report['effective']['limits']['groups']:
                 raise ValueError('IP/month policy group cap exceeded')
+        if login_bursts is not None:
+            complete = report['counts']['unparsed'] == 0
+            sizes = (verified_login_body_sizes(raw, report['details'], login_bursts.login_paths)
+                     if complete and not login_bursts.over_capacity else {})
+            login_bursts.add_day(day, report['details'], sizes, complete)
         totals.update(report['counts'])
         actors.update(report['actors'])
         operator_counts.update(report.get('operator_evidence', {}).get('counts', {}))
@@ -746,17 +816,22 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
                       'input_sha256': report['input_sha256'], 'request_filtered_log': manifest,
                       'config_sha256': report['config_sha256'], 'period': period, 'analysis_context_sha256': analysis_context_sha256,
                       'analysis_context': context_identity, 'analysis_window_seconds': window})
-    # New request-only rules run after every primary partition is validated.
-    # Existing expansion triggers were already frozen above, so no new rule can
-    # promote a weak witness into source-IP/month exclusion.
     available = [entry for entry in daily if not entry.get('classification_unavailable') and not entry.get('empty_partition')]
+    burst_evidence = login_bursts.finish() if login_bursts is not None else None
+    if burst_evidence is not None:
+        burst_matches, burst_status = burst_evidence
+        burst_context = digest(canonical_binding([
+            burst_status, login_bursts.thresholds,
+            sorted((day, line, proof['campaign_id']) for (day, line), proof in burst_matches.items())]))
+        for entry in daily:
+            entry['analysis_context_sha256'] = digest(canonical_binding([entry['analysis_context_sha256'], burst_context]))
     automation = prepare_automation([output / 'reports' / (e['day'] + '.json') for e in available], cfg,
                                    {e['day'] for e in daily if not e.get('classification_unavailable')})
     for entry in available:
         path = output / 'reports' / (entry['day'] + '.json')
         report = json.loads(path.read_bytes().decode('utf-8'))
         previous_behavior = dict(report['behavior'])
-        apply_automation(report, entry['day'], automation, cfg)
+        apply_automation(report, entry['day'], automation, cfg, burst_evidence)
         for key in set(previous_behavior) | set(report['behavior']):
             if (key.endswith('_requests') or key in ('inclusion_overrides', 'flagged_source_groups')) and isinstance(report['behavior'].get(key), int):
                 behavior[key] += report['behavior'][key] - previous_behavior.get(key, 0)
@@ -854,7 +929,8 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
             match = RECORD.match(logical)
             if not match or int(match[2]) != record['status'] or digest(logical) != record['request_id']:
                 raise RuntimeError('Review could not bind the original request')
-            record['method'] = match[1].split(b' ', 1)[0].decode('ascii')
+            if (record.get('distributed_login_evidence') or {}).get('variant') != LOGIN_BURST_VARIANT:
+                record['method'] = match[1].split(b' ', 1)[0].decode('ascii')
             record['response_body_bytes'] = 0 if record['status'] == 304 or match[3] == b'-' else int(match[3])
             record.update(request_excluded=direct, ip_excluded=ip_selected, excluded=excluded,
                           behavior_included=included, ip_automation_evidence=trigger if ip_selected else None)
@@ -982,6 +1058,8 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
                                'Input must contain the intended site/month coverage; unparsed or unattributable rows remain preserved.'],
                'classification_files': {path.name: digest(path.read_bytes()) for path in sorted((output / 'classification').iterdir())},
                'review_files': {path.name: digest(path.read_bytes()) for path in sorted((output / 'review').iterdir())}}
+    if burst_evidence is not None:
+        summary['distributed_login_burst'] = dict(burst_status, flagged_requests=len(burst_matches))
     private_write(output / 'summary.json', (json.dumps(summary, sort_keys=True, indent=2) + '\n').encode('utf-8'))
     return summary
 

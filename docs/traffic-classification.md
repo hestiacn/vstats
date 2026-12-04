@@ -930,21 +930,22 @@ it does not authenticate a crawler operator or expand the verified-IP registry.
 
 ## Distributed login probing (optional)
 
-`distributed_login` is disabled by default. Enable it only after configuring exact
-`login_paths` and `admin_paths` for the site. They must be disjoint normalized paths;
+In standalone classifier configuration, `distributed_login` is disabled by
+default. Enable it after configuring exact `login_paths` and `admin_paths` for
+the site. They must be disjoint normalized paths;
 queries are discarded before matching. It uses HTTP methods from Apache logs or the
 optional JSONL `method` string (1–32 ASCII letters, normalized uppercase). A missing
 method is accepted but cannot support this rule. No request bodies, credentials,
 cookies or authentication results are collected.
 
-Defaults are heuristic assumptions, not calibrated detection accuracy:
+Defaults are heuristic assumptions, with accuracy unmeasured:
 `enabled: 0`, `window_seconds: 1800`, `min_requests: 30`, `min_sources: 3`,
 `min_post_requests: 10`, `distinct_user_agents: 8`, `distinct_platforms: 2`,
 `min_source_posts: 2`, `distinct_source_user_agents: 2`,
 `distinct_source_platforms: 2`, `shared_user_agents: 1`,
 `login_paths: []`, `admin_paths: []`.
 
-A candidate campaign must meet all pooled thresholds inside one window, using only
+A repeated-source campaign must meet all pooled thresholds inside one window, using only
 participating literal-IP sources on the same host. Each source independently needs
 repeated login POSTs, diversity in POST user-agent and platform claims, and an ordered
 login POST followed by a GET to a configured login/admin path. It must share the
@@ -983,6 +984,30 @@ request once. Existing request-ID inclusions, request-only comparison and option
 whole-IP/month expansion apply unchanged. Shared proxies, browser popularity,
 authorized tests, sparse sources and bots imitating stable flows limit inference;
 unknown traffic must not be described as verified human.
+
+### Short login bursts
+
+In the report builder and the Filters UI, `distributed_login.burst_enabled`
+defaults to integer `1`. Burst analysis requires the existing filter and both
+path lists. Set the value to `0` in Advanced to disable burst analysis.
+
+The report builder groups trusted, combined-log POSTs by observed virtual host
+and configured login path in 120-second UTC windows starting every 60 seconds.
+After removing sources with browsing continuity, at least 90% must have made
+one login POST. A match needs at least 30 such sources and must meet the
+configured pooled source, request, POST, agent and platform minima. The POSTs
+must share a positive recorded HTTP 200 response size and carry observed
+browser claims, with at least one exact agent shared by two sources.
+
+A GET returning 200, 206 or 304 within 120 seconds on either side protects
+the same source and exact agent when it targets a login/admin path or has a
+same-site referrer to the login path. Path matching ignores queries. Missing
+or invalid primary UTC partitions leave the affected windows unevaluated.
+
+The report builder counts these heuristic matches under Distributed login
+probing. They can remove only their own POSTs, subject to inclusions. Existing
+repeated-source witnesses take precedence and keep their IP/month eligibility.
+Standalone `traffic-classify.pl` evaluates repeated-source campaigns only; short bursts need the report builder's verified daily corpus.
 
 
 ## Boundary evidence and slower campaigns
@@ -1024,7 +1049,7 @@ keeps halo logs private. Missing neighbors supply no evidence. Unparseable halo
 lines remain unavailable evidence; they do not become timestamped requests.
 
 Each `daily_reports` entry exposes `analysis_context_sha256`, hashing the selected
-before/after bytes and required evidence radius. A cached monthly replay must bind these
+halo and evidence radius, plus effective short-burst results. A cached monthly replay must bind these
 values in addition to primary daily input, evidence, source and configuration
 hashes. Native configurations containing `Include "..."` or `#include "..."`
 are never reused, because the signature does not bind included contents; all

@@ -112,8 +112,9 @@ identity. Choose the native level with that limitation in mind.
 
 The filtering PR and its detector extension are intended to ship together as
 one feature. There is no upgrade path between their incomplete, unmerged draft
-schemas. Stored and browser profiles must contain every current choice and
-classifier field; incomplete profiles are refused before publication. A host
+schemas. Schema-1 profiles may omit the optional `distributed_login.burst_enabled`
+setting and inherit the enabled default. Other incomplete profiles are refused
+before publication. A host
 holding incomplete draft profiles must reset/rebuild them outside the product
 before installing the final detector extension. Verified import of an existing
 native/managed setup and native-only onboarding remain supported.
@@ -323,6 +324,12 @@ rule also accepts alternative browser-change or separated platform-switch
 witnesses; only its original stronger conjunction can trigger IP/month
 expansion. The IP policy checkbox therefore does not turn every new heuristic
 into a whole-source exclusion. New profiles and Reset check the query filter.
+
+The existing Distributed login probing filter evaluates short login bursts
+by default when enabled and both the login and admin paths are configured.
+Set `burst_enabled` to `0` in Advanced to disable burst analysis. Burst
+matches affect only their recorded POSTs. The optional IP/month policy still
+requires qualifying independent evidence.
 
 Robots-file requests and successful content-page walks alone remain visible.
 Self-declared CVE PoC tools follow the native crawler-signatures choice and do
