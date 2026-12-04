@@ -19,10 +19,6 @@ $gi
 /;
 use Encode qw(encode_utf8 decode_utf8);
 use open ':std', ':encoding(UTF-8)';
-sub _t {
-    my $str = shift;
-    return $str;
-}
 
 sub Init_geoipfree {
     my $InitParams=shift;
@@ -41,7 +37,7 @@ sub GetCountryCodeByName_geoipfree {
         my ($country_code, $full_location, $state, $city) = $gi->LookUp($param);
         
         my $display_location = '';
-        if ($full_location && $full_location ne '' && $full_location ne _t("Unknown")) {
+        if ($full_location && $full_location ne '' && $full_location ne "Unknown") {
             $display_location = $full_location;
         } elsif ($city && $city ne '') {
             $display_location = "$country_code, $city";
@@ -74,7 +70,7 @@ sub GetCountryCodeByAddr_geoipfree {
         my ($country_code, $full_location, $state, $city) = $gi->LookUp($param);
         
         my $display_location = '';
-        if ($full_location && $full_location ne '' && $full_location ne _t("Unknown")) {
+        if ($full_location && $full_location ne '' && $full_location ne "Unknown") {
             $display_location = $full_location;
         } elsif ($city && $city ne '') {
             $display_location = "$country_code, $city";

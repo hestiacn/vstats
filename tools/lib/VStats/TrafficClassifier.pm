@@ -217,7 +217,9 @@ sub config {
     for my $key (keys %$d) {
         if (!exists $c->{$key}) { $c->{$key}=$d->{$key}; next; }
         if (ref($d->{$key}) eq 'HASH') {
-            _keys($c->{$key},keys %{$d->{$key}});
+            my @allowed = keys %{$d->{$key}};
+            push @allowed, 'burst_enabled' if $key eq 'distributed_login';
+            _keys($c->{$key}, @allowed);
             for my $k (keys %{$d->{$key}}) { $c->{$key}{$k}=$d->{$key}{$k} if !exists $c->{$key}{$k}; }
         }
     }
@@ -296,7 +298,9 @@ sub config {
     _uint($rapid->{distinct_paths},$FIXED->{paths},2);
     _uint($rapid->{not_found_requests},$rapid->{min_requests},2);
     _bad('Rapid scan paths exceed requests') if $rapid->{distinct_paths}>$rapid->{min_requests};
-    my $dl=$c->{distributed_login}; _uint($dl->{enabled},1); _uint($dl->{window_seconds},$FIXED->{distributed_max_window},1);
+    my $dl=$c->{distributed_login}; _uint($dl->{enabled},1);
+    _uint($dl->{burst_enabled},1) if exists $dl->{burst_enabled};
+    _uint($dl->{window_seconds},$FIXED->{distributed_max_window},1);
     for my $key (qw(min_requests min_post_requests distinct_user_agents min_source_posts distinct_source_user_agents)) {
         _uint($dl->{$key},$d->{limits}{records},2);
     }

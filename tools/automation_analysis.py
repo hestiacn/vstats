@@ -19,6 +19,12 @@ MAX_RECORDS = 500000
 MAX_GROUPS = 100000
 MAX_REPORT_BYTES = 128 * 1024 * 1024
 MAX_CORPUS_BYTES = 768 * 1024 * 1024
+LOGIN_BURST_VARIANT = 'distributed_login_burst_v1'
+LOGIN_BURST_DEFAULT_ENABLED = 1
+LOGIN_BURST_SECONDS = 120
+LOGIN_BURST_MIN_SOURCES = 30
+LOGIN_BURST_SINGLETON_PERCENT = 90
+LOGIN_BURST_MAX_RESPONSE_BYTES = 999999999999999
 ASSET = re.compile(r'\.(?:css|[cm]?js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|pdf|zip|gz|mp[34]|webm|ogg|wav)$', re.I)
 PLATFORMLESS = re.compile(r'^Mozilla/5\.0 AppleWebKit/[0-9.]+ \(KHTML, like Gecko\) Chrome/[0-9.]+ Safari/[0-9.]+$')
 SITEMAP = re.compile(r'^/(?:[A-Za-z0-9_-]+/)*(?:sitemap(?:[_-]index)?|[A-Za-z0-9_-]+-sitemap[0-9]*|wp-sitemap-[A-Za-z0-9_-]+)\.xml(?:\.gz)?$')
@@ -95,6 +101,168 @@ def _continuity(rows):
         lo, hi = bisect.bisect_left(times, start), bisect.bisect_right(times, end)
         return prefix[hi] != prefix[lo]
     return times, veto
+
+
+def login_burst_enabled(config):
+    rule = config['distributed_login']
+    return bool(rule['enabled'] and rule.get('burst_enabled', LOGIN_BURST_DEFAULT_ENABLED))
+
+
+_LoginPost = collections.namedtuple(
+    '_LoginPost', 'day line_index request_id stamp agent platform body_bytes strong')
+
+
+class LoginBursts:
+    """Extra request-only evidence for the existing distributed-login filter."""
+
+    def __init__(self, config):
+        rule = config['distributed_login']
+        self.login_paths = set(rule['login_paths'])
+        self.navigation_paths = self.login_paths | set(rule['admin_paths'])
+        self.thresholds = {
+            'sources': max(LOGIN_BURST_MIN_SOURCES, rule['min_sources'],
+                           rule['min_requests'], rule['min_post_requests']),
+            'user_agents': rule['distinct_user_agents'],
+            'platforms': rule['distinct_platforms'],
+            'singleton_percent': LOGIN_BURST_SINGLETON_PERCENT,
+        }
+        self.group_cap = min(MAX_GROUPS, config['limits']['groups'])
+        self.campaign_cap = config['limits']['groups']
+        self.days = {}
+        self.windows = collections.defaultdict(lambda: collections.defaultdict(list))
+        self.navigation = collections.defaultdict(list)
+        self.legacy_campaigns = set()
+        self.record_count = 0
+        self.source_windows = 0
+        self.over_capacity = False
+
+    def _exhaust(self):
+        self.over_capacity = True
+        self.windows.clear()
+        self.navigation.clear()
+        self.legacy_campaigns.clear()
+
+    def add_day(self, day, records, body_sizes, complete):
+        if self.over_capacity:
+            return
+        self.record_count += len(records)
+        if self.record_count > MAX_RECORDS:
+            self._exhaust()
+            return
+        self.days[day] = complete
+        for record in records:
+            if record['distributed_login_flagged']:
+                proof = record['distributed_login_evidence']
+                self.legacy_campaigns.add((record['source_month'], proof['campaign_id'], record['source_key']))
+                if len(self.legacy_campaigns) > self.campaign_cap:
+                    self._exhaust()
+                    return
+            if not record.get('source_key') or not record.get('observed_vhost'):
+                continue
+            if record.get('source_format') != 'combined' or record.get('client_source') not in ('socket_peer', 'trusted_proxy'):
+                continue
+            host = record['observed_vhost']
+            source = record['source_key']
+            target = record.get('normalized_target')
+            stamp = record['timestamp']
+            fields = record.get('field_observability') or {}
+            agent = record.get('user_agent') if fields.get('user_agent') == 'value' else None
+            if complete and record['method'] == 'GET' and agent and record['status'] in (200, 206, 304):
+                referrer = record.get('referrer_path')
+                if target in self.navigation_paths:
+                    self.navigation[(host, source, agent, None)].append(stamp)
+                elif (fields.get('referrer') == 'value' and referrer in self.login_paths and
+                      record.get('referrer_host') in (host, host + '.')):
+                    self.navigation[(host, source, agent, referrer)].append(stamp)
+                if len(self.navigation) > self.group_cap:
+                    self._exhaust()
+                    return
+            elif record['method'] == 'POST' and target in self.login_paths:
+                post = _LoginPost(day, record['line_index'], record['request_id'], stamp, agent,
+                                  record.get('browser_claim_platform'), body_sizes.get(record['line_index']),
+                                  record['distributed_login_flagged'])
+                for offset in (0, LOGIN_BURST_SECONDS // 2):
+                    start = stamp - (stamp - offset) % LOGIN_BURST_SECONDS
+                    window = self.windows[(start, host, target)]
+                    if source not in window:
+                        self.source_windows += 1
+                        if self.source_windows > self.group_cap:
+                            self._exhaust()
+                            return
+                    window[source].append(post)
+
+    def _has_navigation(self, host, source, target, post):
+        if not post.agent:
+            return False
+        for path in (None, target):
+            times = self.navigation.get((host, source, post.agent, path), ())
+            start = bisect.bisect_left(times, post.stamp - LOGIN_BURST_SECONDS)
+            if start < len(times) and times[start] <= post.stamp + LOGIN_BURST_SECONDS:
+                return True
+        return False
+
+    def _partitions(self, host, target, sources):
+        remaining = {source: posts for source, posts in sources.items()
+                     if not any(self._has_navigation(host, source, target, post) for post in posts)}
+        singletons = {source: posts[0] for source, posts in remaining.items() if len(posts) == 1}
+        if (len(singletons) < self.thresholds['sources'] or
+                100 * len(singletons) < LOGIN_BURST_SINGLETON_PERCENT * len(remaining)):
+            return
+        partitions = collections.defaultdict(dict)
+        for source, post in singletons.items():
+            if post.agent and post.platform and post.body_bytes:
+                partitions[post.body_bytes][source] = post
+        for body_bytes, members in sorted(partitions.items()):
+            agents = collections.Counter(post.agent for post in members.values())
+            platforms = {post.platform for post in members.values()}
+            shared = sum(count > 1 for count in agents.values())
+            if (len(members) >= self.thresholds['sources'] and len(agents) >= self.thresholds['user_agents'] and
+                    len(platforms) >= self.thresholds['platforms'] and shared):
+                yield members, {
+                    'variant': LOGIN_BURST_VARIANT, 'response_body_bytes': body_bytes,
+                    'considered_sources': len(remaining), 'singleton_sources': len(singletons),
+                    'distinct_sources': len(members), 'distinct_user_agents': len(agents),
+                    'distinct_platforms': len(platforms), 'shared_user_agents': shared,
+                }
+
+    def finish(self):
+        status = {'variant': LOGIN_BURST_VARIANT, 'status': 'evaluated', 'unavailable_windows': 0,
+                  'unavailable_partitions': len(self.days) - sum(self.days.values())}
+        matches = {}
+        if self.over_capacity:
+            status['status'] = 'unavailable_capacity'
+            return matches, status
+        for times in self.navigation.values():
+            times.sort()
+        campaigns = set()
+        for (start, host, target), sources in sorted(self.windows.items()):
+            first = datetime.datetime.utcfromtimestamp(max(0, start - LOGIN_BURST_SECONDS)).date().isoformat()
+            last = datetime.datetime.utcfromtimestamp(start + 2 * LOGIN_BURST_SECONDS - 1).date().isoformat()
+            if not (self.days.get(first) and self.days.get(last)):
+                status['unavailable_windows'] += 1
+                continue
+            if len(sources) < self.thresholds['sources']:
+                continue
+            for members, proof in self._partitions(host, target, sources):
+                posts = list(members.values())
+                proof.update(
+                    grid_start=start, thresholds=self.thresholds,
+                    **{'from': min(post.stamp for post in posts), 'until': max(post.stamp for post in posts)}
+                )
+                proof['campaign_id'] = identity([LOGIN_BURST_VARIANT, host, target, start, proof,
+                                                  sorted(post.request_id for post in posts)])
+                for source, post in members.items():
+                    member = (post.day, post.line_index)
+                    if post.strong or member in matches:
+                        continue
+                    campaigns.add((post.day[:7], proof['campaign_id'], source))
+                    if len(campaigns) + len(self.legacy_campaigns) > self.campaign_cap:
+                        status['status'] = 'unavailable_capacity'
+                        return {}, status
+                    matches[member] = dict(proof, member_request_id=post.request_id)
+        if status['unavailable_windows'] or status['unavailable_partitions']:
+            status['status'] = 'partial_context' if matches else 'unavailable_context'
+        return matches, status
 
 
 def prepare(report_paths, config, valid_days):
@@ -414,11 +582,13 @@ def prepare(report_paths, config, valid_days):
     return result
 
 
-def apply_report(report, day, analysis, config):
+def apply_report(report, day, analysis, config, login_bursts=None):
     """Add corpus evidence without changing actors or legacy expansion rights."""
     report['corpus_analysis'] = {k: analysis[k] for k in ('version', 'status', 'context_sha256', 'signatures')}
     old_counts = {rule: 0 for rule in RULES}
     included_ids = set(config['behavior_include'])
+    burst_matches, burst_status = login_bursts if login_bursts is not None else ({}, None)
+    burst_count = 0
     report['behavior']['legacy_eligible_requests'] = report['behavior'].get('eligible_requests', 0)
     report['behavior']['corpus_eligible_requests'] = sum((day, r['line_index']) in analysis['eligible_keys'] for r in report['details'])
     if all('legacy_behavior_eligible' in r for r in report['details']):
@@ -435,19 +605,25 @@ def apply_report(report, day, analysis, config):
             if rule in proofs:
                 record[rule + '_evidence'] = proofs[rule]
                 old_counts[rule] += 1
-        if not proofs:
+        burst = burst_matches.get((day, record['line_index'])) if not record.get('distributed_login_flagged') else None
+        if not proofs and not burst:
             continue
         automation_proofs = {rule: proof for rule, proof in proofs.items() if rule in AUTOMATION_RULES}
-        if automation_proofs:
-            record['suspected_automation'] = True
-        if automation_proofs and not old:
-            report['behavior']['flagged_requests'] += 1
-            report['behavior']['actors'][record['actor']] += 1
         legacy_flags = sum(bool(record.get(key)) for key in (
             'broad_probing_flagged', 'probing_flagged', 'rapid_scan_flagged', 'distributed_login_flagged',
             'login_rotation_flagged', 'head_scan_flagged', 'sensitive_scan_flagged', 'wp_enumeration_flagged',
             'wp_query_probe_flagged', 'backdoor_probe_flagged', 'protocol_probe_flagged', 'service_discovery_flagged'))
-        if legacy_flags < 2 and legacy_flags + len(automation_proofs) >= 2:
+        if burst:
+            record['distributed_login_flagged'] = True
+            record['distributed_login_evidence'] = burst
+            burst_count += 1
+        new_flags = len(automation_proofs) + int(bool(burst))
+        if new_flags:
+            record['suspected_automation'] = True
+        if new_flags and not old:
+            report['behavior']['flagged_requests'] += 1
+            report['behavior']['actors'][record['actor']] += 1
+        if legacy_flags < 2 and legacy_flags + new_flags >= 2:
             report['behavior']['overlap_requests'] += 1
         if record['request_id'] in included_ids:
             if not record['behavior_included']:
@@ -459,11 +635,13 @@ def apply_report(report, day, analysis, config):
         report['behavior'][rule + '_flagged_requests'] = count
         report['behavior'][rule + '_rule'] = {'enabled': bool(config[rule]['enabled']),
             'rule_id': rule + '_v1', 'flagged_requests': count, 'evaluation_status': analysis['status']}
+    if burst_status is not None:
+        report['behavior']['distributed_login_flagged_requests'] += burst_count
+        report['behavior']['distributed_login_rule']['burst'] = dict(burst_status, flagged_requests=burst_count)
     report['behavior']['enabled'] = bool(report['behavior']['enabled'] or any(config[k]['enabled'] for k in AUTOMATION_RULES))
     report['behavior']['rule_id'] = 'behavior_union_v10'
     report['behavior']['flagged_source_groups'] = len({(r.get('source_key'), r.get('host'))
         for r in report['details'] if r['suspected_automation']})
     report['adjusted_requests']['excluded'] = sum(bool(r['excluded']) for r in report['details'])
     report['adjusted_requests']['remaining'] = report['counts']['analyzed'] - report['adjusted_requests']['excluded']
-    # ip_expansion_eligible is deliberately never assigned or broadened here.
     return report
