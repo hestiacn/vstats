@@ -22,6 +22,7 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from automation_analysis import load_redirect_witnesses
 from automation_analysis import RULES as CORPUS_RULES, prepare as prepare_automation, apply_report as apply_automation
 from automation_analysis import (
     LOGIN_BURST_MAX_RESPONSE_BYTES, LOGIN_BURST_MIN_SOURCES, LOGIN_BURST_SECONDS,
@@ -825,8 +826,17 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
             sorted((day, line, proof['campaign_id']) for (day, line), proof in burst_matches.items())]))
         for entry in daily:
             entry['analysis_context_sha256'] = digest(canonical_binding([entry['analysis_context_sha256'], burst_context]))
+    unavailable = {e['day'] for e in daily if e.get('classification_unavailable')}
+    redirects = {}
+    if cfg['compound_automation']['enabled']:
+        try:
+            redirects = load_redirect_witnesses(inputs, {
+                entry['day']: {'sha256': entry['input_sha256']} for entry in daily},
+                unavailable_days=unavailable)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            pass
     automation = prepare_automation([output / 'reports' / (e['day'] + '.json') for e in available], cfg,
-                                   {e['day'] for e in daily if not e.get('classification_unavailable')})
+                                    {e['day'] for e in daily} - unavailable, redirects, unavailable)
     for entry in available:
         path = output / 'reports' / (entry['day'] + '.json')
         report = json.loads(path.read_bytes().decode('utf-8'))
