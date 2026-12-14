@@ -22,7 +22,7 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from automation_analysis import load_redirect_witnesses
+from automation_analysis import MAX_REPORT_BYTES, load_redirect_witnesses
 from automation_analysis import RULES as CORPUS_RULES, prepare as prepare_automation, apply_report as apply_automation
 from automation_analysis import (
     LOGIN_BURST_MAX_RESPONSE_BYTES, LOGIN_BURST_MIN_SOURCES, LOGIN_BURST_SECONDS,
@@ -804,6 +804,12 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
             sizes = (verified_login_body_sizes(raw, report['details'], login_bursts.login_paths)
                      if complete and not login_bursts.over_capacity else {})
             login_bursts.add_day(day, report['details'], sizes, complete)
+        # Keep formatting from consuming the corpus analysis byte budget.
+        report_size = report_path.stat().st_size
+        if report_size <= MAX_REPORT_BYTES:
+            compact_report = (json.dumps(report, sort_keys=True, separators=(',', ':')) + '\n').encode('ascii')
+            if len(compact_report) < report_size:
+                report_path.write_bytes(compact_report)
         totals.update(report['counts'])
         actors.update(report['actors'])
         operator_counts.update(report.get('operator_evidence', {}).get('counts', {}))
