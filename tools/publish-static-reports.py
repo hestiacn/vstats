@@ -28,9 +28,14 @@ import uuid
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from normalize_logs import build_snapshot, merge_observability
+from normalize_logs import COMBINED, LINE, build_snapshot, merge_observability, record_epoch
 from native_history_cache import read_history, restore_history
 from automation_analysis import RULES as CORPUS_RULES
+from automation_analysis import (
+    MAX_RECORDS, MAX_REPORT_BYTES, REDIRECT_AGENT, REDIRECT_ALIASES, REDIRECT_DIRECTORY,
+    REDIRECT_LOG, REDIRECT_LOG_BYTES, REDIRECT_LOG_SECONDS, REDIRECT_PORTS, REDIRECT_VERSION,
+    load_redirect_witnesses, read_witness_file,
+)
 from vstats_filters import (add_filters_menu, native_shell, canonical, identity, read_json,
                             atomic_json, validate_profile, defaults, filter_status, FILTERS, RULES, GENERATION,
                             classifier_config, filter_catalogue,
@@ -715,7 +720,209 @@ def normalized_day(line):
     return stamp.strftime('%Y-%m-%d'), stamp
 
 
-def update_behavior_corpus(site, snapshot, account, token):
+def snapshot_redirect_capture(log_root, site):
+    root = Path(log_root)
+    try:
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            return {}
+        raw = read_witness_file(root / REDIRECT_LOG, REDIRECT_LOG_BYTES)
+        if raw and not raw.endswith(b'\n'):
+            return {}
+        now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        observations = {}
+        for line in raw.split(b'\n')[:-1]:
+            fields = line.decode('ascii').split(' ')
+            if len(fields) != 12 or fields[0] != REDIRECT_VERSION or line != b' '.join(line.split()):
+                return {}
+            _, stamp, vhost, alias, local, remote, keepalive, status, claim, referer, avif, sxg = fields
+            if vhost not in (site, 'www.' + site):
+                continue
+            numbers = (stamp, local, remote, keepalive, status)
+            if (alias not in REDIRECT_ALIASES or any(not re.fullmatch(r'[0-9]{1,12}', word) for word in numbers) or
+                    any(flag not in ('1', '-') for flag in (claim, referer, avif, sxg))):
+                return {}
+            key = tuple(map(int, numbers))
+            stamp, local, remote, keepalive, status = key
+            if (not now - REDIRECT_LOG_SECONDS <= stamp <= now or local not in REDIRECT_PORTS.values() or
+                    not 1 <= remote <= 65535 or keepalive > 1000000 or status not in (200, 301)):
+                continue
+            day = datetime.datetime.utcfromtimestamp(stamp).date().isoformat()
+            rows = observations.setdefault(day, {})
+            positive = claim == avif == sxg == '1'
+            rows[key] = (alias, referer == '1', positive) if key not in rows else None
+        return observations
+    except (OSError, ValueError, OverflowError):
+        return {}
+
+
+def redirect_day_facts(site, rows, metadata, previous, observed):
+    candidates = {}
+    request_counts = Counter()
+    root_referers = {}
+    for scheme in REDIRECT_PORTS:
+        for alias, host in (('apex', site), ('www', 'www.' + site)):
+            exact = (scheme + '://' + host).encode('ascii')
+            root_referers[exact] = root_referers[exact + b'/'] = scheme + ':' + alias
+    for row in rows:
+        match = LINE.fullmatch(row.rstrip(b'\n'))
+        if not match or match['status'] not in (b'200', b'301'):
+            continue
+        request_id = hashlib.sha256(row.rstrip(b'\n')).hexdigest()
+        request_counts[request_id] += 1
+        source = metadata.get(request_id) or {}
+        counters = source.get('connection_fields') or {}
+        local = REDIRECT_PORTS.get(source.get('scheme'))
+        if not local or not all(type(counters.get(field)) is int for field in ('remote_port', 'keepalive')):
+            continue
+        key = (record_epoch(match), local, counters['remote_port'], counters['keepalive'], int(match['status']))
+        if key in previous or key in observed:
+            candidates[key] = (request_id, match, source) if key not in candidates else None
+    facts = {}
+    for key in sorted(previous.keys() | observed.keys()):
+        prior = previous.get(key)
+        if key in previous and prior is None:
+            facts[key] = None
+            continue
+        candidate = candidates.get(key)
+        if not candidate or request_counts[candidate[0]] != 1:
+            if key in candidates or key in previous:
+                facts[key] = None
+            continue
+        request_id, match, source = candidate
+        fields = COMBINED.fullmatch(match['tail'])
+        local = key[1]
+        vhost = source.get('vhost')
+        if (not fields or not re.fullmatch(rb'"GET / HTTP/[0-9]+\.[0-9]+"', match['request']) or
+                source.get('format') != 'combined' or source.get('client_source') != 'socket_peer' or
+                source.get('user_agent') != 'value' or fields[2][1:-1] != REDIRECT_AGENT.encode('ascii') or
+                (vhost not in (site, 'www.' + site) and (local != 80 or vhost is not None))):
+            if key in previous:
+                facts[key] = None
+            continue
+        if local == 80:
+            referer = '-' if key[4] == 301 and source.get('referrer') in ('absent', 'unobserved') else None
+        else:
+            referer = root_referers.get(fields[1][1:-1]) if source.get('referrer') == 'value' else None
+        if key in observed:
+            note = observed[key]
+            proof = [request_id, note[0], referer] if note and note[2] and referer and note[1] == (referer != '-') else None
+            if key in previous and prior != proof:
+                proof = None
+            if proof or key in previous or note is None:
+                facts[key] = proof
+        elif prior and prior[0] == request_id and prior[2] == referer:
+            facts[key] = prior
+        elif key in previous:
+            facts[key] = None
+    return facts
+
+
+def write_redirect_bundle(destination, files, gid):
+    if not files:
+        return
+    temporary = destination / ('.' + REDIRECT_DIRECTORY)
+    temporary.mkdir(mode=0o750)
+    try:
+        os.chown(str(temporary), 0, gid)
+        for day, raw, original in files:
+            target = temporary / (day + '.json')
+            if original is not None:
+                try:
+                    os.link(str(original), str(target))
+                except OSError:
+                    pass
+                else:
+                    if read_witness_file(target, len(raw)) != raw:
+                        raise ValueError('Redirect witness changed while linking')
+                    continue
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+            with os.fdopen(fd, 'wb') as stream:
+                os.fchown(stream.fileno(), 0, gid)
+                stream.write(raw)
+        os.replace(str(temporary), str(destination / REDIRECT_DIRECTORY))
+    finally:
+        if temporary.exists():
+            shutil.rmtree(str(temporary), ignore_errors=True)
+
+
+def retain_redirect_witnesses(site, origin, destination, days, rows, metadata, observed, gid,
+                              legacy_base=None, quarantined=(), prior_input_days=()):
+    blocked = set(quarantined)
+
+    def quarantined_result():
+        return None, sorted((blocked | set(prior_input_days)) & set(days))
+
+    try:
+        previous, prior_days = {}, {}
+        base = destination.parents[2]
+        pending, seen = origin, set()
+        while pending is not None:
+            source = Path(pending)
+            old_base = source.parents[2]
+            siblings = (base.name == old_base.name == 'base' and base.parents[1] == old_base.parents[1]
+                        and base.parents[1].name == 'runs' and GENERATION.fullmatch(old_base.parent.name))
+            if (source in seen or source.resolve() != source or source.parts[-3:-1] != ('corpus', site)
+                    or (old_base not in (base, legacy_base) and not siblings)):
+                return quarantined_result()
+            seen.add(source)
+            receipt = read_json(source / 'receipt.json', root_owned=True)
+            prior_days = receipt['days']
+            if not isinstance(prior_days, dict):
+                return quarantined_result()
+            marker = receipt.get('redirect_quarantine_days', [])
+            if (not isinstance(marker, list) or
+                    any(not isinstance(day, str) or day not in prior_days for day in marker)):
+                return quarantined_result()
+            blocked.update(marker)
+            previous = load_redirect_witnesses(source, prior_days, site)
+            if previous:
+                break
+            pending = receipt.get('redirect_origin')
+    except (OSError, ValueError, LookupError, TypeError, OverflowError, RuntimeError):
+        return quarantined_result()
+
+    files, total_bytes, total_rows = [], 0, 0
+    try:
+        for day in sorted(previous.keys() | observed.keys()):
+            if day not in days or day in blocked:
+                continue
+            _, old_raw, old_facts = previous.get(day, (site, None, {}))
+            same_day = old_raw is not None and prior_days[day] == days[day]
+            if old_raw is not None:
+                try:
+                    path = source / (day + '.log')
+                    before = path.lstat()
+                    if not (same_day and not before.st_mode & 0o022
+                            and os.path.samestat(before, (destination / path.name).lstat())):
+                        bound = prior_days[day]
+                        if hashlib.sha256(read_witness_file(path, bound['bytes'])).hexdigest() != bound['sha256']:
+                            return quarantined_result()
+                except (OSError, ValueError, LookupError, TypeError, OverflowError):
+                    return quarantined_result()
+            if same_day and day not in observed:
+                raw, facts = old_raw, old_facts
+            else:
+                facts = redirect_day_facts(site, rows[day], metadata, old_facts, observed.get(day, {}))
+                if not facts:
+                    continue
+                raw = canonical({'version': REDIRECT_VERSION, 'site': site,
+                                 'input_sha256': days[day]['sha256'],
+                                 'observability_sha256': days[day]['observability_sha256'],
+                                 'records': [list(key) + [proof] for key, proof in sorted(facts.items())]})
+            total_bytes += len(raw)
+            total_rows += len(facts)
+            if total_bytes > MAX_REPORT_BYTES or total_rows > MAX_RECORDS:
+                return origin, sorted(blocked & set(days))
+            original = source / REDIRECT_DIRECTORY / (day + '.json') if raw == old_raw else None
+            files.append((day, raw, original))
+        write_redirect_bundle(destination, files, gid)
+    except (OSError, ValueError, LookupError, TypeError, OverflowError, RuntimeError):
+        return origin, sorted(blocked & set(days))
+    return (str(destination) if files else None), sorted(blocked & set(days))
+
+
+def update_behavior_corpus(site, snapshot, account, token, redirect_capture=None, legacy_base=None):
     parent = os.path.join(BASE, 'corpus', site)
     current = os.path.join(parent, 'current')
     if not os.path.islink(current):
@@ -795,9 +1002,20 @@ def update_behavior_corpus(site, snapshot, account, token):
             handle.write(metadata_raw)
         os.chown(metadata_target, 0, account.pw_gid); os.chmod(metadata_target, 0o640)
         days[day] = dict(days[day], observability_sha256=hashlib.sha256(metadata_raw).hexdigest())
+    quarantined = receipt.get('redirect_quarantine_days', [])
+    if (not isinstance(quarantined, list) or
+            any(not isinstance(day, str) or day not in receipt['days'] for day in quarantined)):
+        origin, quarantined = None, sorted(set(receipt['days']) & set(days))
+    else:
+        origin, quarantined = retain_redirect_witnesses(
+            site, receipt.get('redirect_origin'), Path(destination), days, all_rows, all_metadata,
+            redirect_capture or {}, account.pw_gid, legacy_base, quarantined, receipt['days'])
     new = {'schema_version': 1, 'days': days, 'native_months': receipt.get('native_months', {}),
+           'redirect_origin': origin,
            'updated_utc': datetime.datetime.utcnow().isoformat() + 'Z', 'previous': old,
            'new_rows': appended, 'merge_policy': 'Maximum observed multiplicity of identical normalized records; retained history is never removed when source logs rotate.'}
+    if quarantined:
+        new['redirect_quarantine_days'] = quarantined
     atomic_private_json(os.path.join(destination, 'receipt.json'), new, account.pw_gid)
     link = os.path.join(parent, '.current-' + token)
     os.symlink(token, link)
@@ -982,7 +1200,8 @@ def native_complement_totals(account, site, work, result_dir, template, days, ev
     return totals
 
 
-def replay_behavior_site(account, site, snapshot, site_work, layer_info, token, verify_repeat):
+def replay_behavior_site(account, site, snapshot, site_work, layer_info, token, verify_repeat,
+                         prepared_corpus=None):
     # Load from the selected application release so the tested helper and its
     # cache identity move together; this also supports isolated replay trials.
     import importlib.util
@@ -990,7 +1209,9 @@ def replay_behavior_site(account, site, snapshot, site_work, layer_info, token, 
     spec = importlib.util.spec_from_file_location('vstats_native_history_cache', cache_path)
     history_cache = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(history_cache)
-    corpus, receipt = update_behavior_corpus(site, snapshot, account, token)
+    if prepared_corpus is None:
+        prepared_corpus = update_behavior_corpus(site, snapshot, account, token)
+    corpus, receipt = prepared_corpus
     work = os.path.join(site_work, 'behavior')
     private_directory(work, account.pw_gid, owner=account.pw_uid, mode=0o700)
     result_dir = os.path.join(work, 'result')
@@ -1230,7 +1451,10 @@ def persist_behavior_views(result, site, account, token):
     receipt['native_months'] = result['native_months']
     atomic_private_json(os.path.join(result['corpus'], 'receipt.json'), receipt, account.pw_gid)
     parent = os.path.dirname(result['corpus'])
-    keep = {os.path.basename(result['corpus']), os.path.basename(result['receipt']['previous'])}
+    keep = {os.path.basename(result['corpus']), os.path.basename(receipt['previous'])}
+    origin = receipt.get('redirect_origin')
+    if isinstance(origin, str) and os.path.dirname(origin) == parent:
+        keep.add(os.path.basename(origin))
     for name in os.listdir(parent):
         if re.fullmatch(r'\d{8}T\d{6}Z-[0-9a-f]{8}', name) and name not in keep:
             path = os.path.join(parent, name)
@@ -1238,7 +1462,7 @@ def persist_behavior_views(result, site, account, token):
                 shutil.rmtree(path)
 
 
-def legacy_main(account, apache_gid):
+def legacy_main(account, apache_gid, frozen_redirects=None, legacy_base=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--verify-repeat', action='store_true')
     options = parser.parse_args()
@@ -1297,6 +1521,10 @@ def legacy_main(account, apache_gid):
                     if type(ip_enabled) is not bool:
                         raise RuntimeError('exclude_automated_ips must be a boolean')
                     info['exclude_automated_ips'] = ip_enabled
+                    frozen = frozen_redirects or {}
+                    capture = frozen[site] if site in frozen else snapshot_redirect_capture(SOURCE_LOG, site)
+                    access_log = os.path.join(input_directory, 'access.log')
+                    prepared_corpus = update_behavior_corpus(site, access_log, account, token, capture, legacy_base)
                     if site in PREVIEW_BASELINE:
                         proposed = PROFILE_MAP[site]
                         applied = PREVIEW_BASELINE[site]['profile']
@@ -1309,13 +1537,16 @@ def legacy_main(account, apache_gid):
                         baseline_work = os.path.join(site_work, 'baseline')
                         private_directory(baseline_work, account.pw_gid)
                         baseline_info = dict(info, exclude_automated_ips=applied['exclude_automated_ips'])
-                        baseline_token = token[:-8] + uuid.uuid4().hex[:8]
-                        baseline = replay_behavior_site(account, site, os.path.join(input_directory, 'access.log'), baseline_work, baseline_info, baseline_token, options.verify_repeat)
+
+                        baseline = replay_behavior_site(account, site, access_log, baseline_work,
+                                                        baseline_info, token, options.verify_repeat,
+                                                        prepared_corpus=prepared_corpus)
                         PREVIEW_BASELINE[site]['totals'] = baseline['totals']['behavior']
                         with open(cfg_path, 'wb') as h:
                             h.write(proposed_config)
                         PROFILE_MAP[site] = proposed
-                    result = replay_behavior_site(account, site, os.path.join(input_directory, 'access.log'), site_work, info, token, options.verify_repeat)
+                    result = replay_behavior_site(account, site, access_log, site_work, info, token,
+                                                  options.verify_repeat, prepared_corpus)
                     after = result['totals']['behavior']
                     state['sites'][site] = {'input': evidence, 'totals': after, 'original_totals': result['totals']['original'],
                         'confirmed_totals': result['totals']['confirmed'], 'request_totals': result['totals']['requests'], 'verified_layer': info,
@@ -1461,7 +1692,15 @@ def clone_private(source, destination, immutable=False):
         os.makedirs(destination, mode=0o750)
         return
     if immutable:
-        shutil.copytree(source, destination, symlinks=True, copy_function=os.link)
+        corpus = Path(source)
+
+        def ignore_witness_sidecars(directory, names):
+            if Path(directory).parent.parent == corpus:
+                return {REDIRECT_DIRECTORY, '.' + REDIRECT_DIRECTORY}.intersection(names)
+            return ()
+
+        shutil.copytree(source, destination, symlinks=True, copy_function=os.link,
+                        ignore=ignore_witness_sidecars)
     else:
         shutil.copytree(source, destination, symlinks=True)
     for directory, dirs, files in os.walk(destination, followlinks=False):
@@ -1753,6 +1992,7 @@ def main():
     control_gid = pwd.getpwnam(settings.get('api_user', 'vstats-control')).pw_gid
     os.umask(0o027)
     request = read_json(options.filter_job) if options.filter_job else None
+    frozen_redirects = {}
     current = Path(real_web) / 'current'
     lock_path = str(Path(real_base) / 'update.lock')
     if options.lock_fd is not None:
@@ -1813,6 +2053,7 @@ def main():
             frozen_bases = tuple(sites[site]['base_names'])
             frozen_snapshot, frozen_input = (build_snapshot(SOURCE_LOG, frozen_bases, str(preflight), sites[site]['log_sources'])
                                             if sites[site].get('log_sources') else build_snapshot(SOURCE_LOG, frozen_bases, str(preflight)))
+            frozen_redirects[site] = {}
             if frozen_input['rejected'] != frozen_input.get('ambiguous_rejections', 0):
                 raise RuntimeError('Input normalization failed; current reports remain applied')
             source_days = set(observed)
@@ -1916,14 +2157,18 @@ def main():
                     private_directory(str(parent), account.pw_gid)
                     seed = parent / ('seed-' + token)
                     private_directory(str(seed), account.pw_gid)
+                    source = Path(private_base) / 'corpus' / site / 'current'
                     for day in actual:
-                        shutil.copyfile(str(Path(private_base) / 'corpus' / site / 'current' / (day + '.log')), str(seed / (day + '.log')))
+                        shutil.copyfile(str(source / (day + '.log')), str(seed / (day + '.log')))
                         os.chown(str(seed / (day + '.log')), 0, account.pw_gid); os.chmod(str(seed / (day + '.log')), 0o640)
-                        old_metadata = Path(private_base) / 'corpus' / site / 'current' / (day + '.observability.json')
+                        old_metadata = source / (day + '.observability.json')
                         if old_metadata.is_file():
                             shutil.copyfile(str(old_metadata), str(seed / old_metadata.name))
                             os.chown(str(seed / old_metadata.name), 0, account.pw_gid); os.chmod(str(seed / old_metadata.name), 0o640)
-                    atomic_json(seed / 'receipt.json', {'days': actual, 'native_months': {}}, gid=account.pw_gid)
+                    seed_receipt = {'days': actual, 'native_months': {}}
+                    if actual:
+                        seed_receipt['redirect_origin'] = str(source.resolve())
+                    atomic_json(seed / 'receipt.json', seed_receipt, gid=account.pw_gid)
                     if (parent / 'current').is_symlink():
                         (parent / 'current').unlink()
                     os.symlink(seed.name, str(parent / 'current'))
@@ -1932,7 +2177,7 @@ def main():
             saved_argv = sys.argv
             sys.argv = [saved_argv[0]] + (['--verify-repeat'] if options.verify_repeat else [])
             try:
-                legacy_main(account, apache_gid)
+                legacy_main(account, apache_gid, frozen_redirects, Path(real_base).resolve())
             finally:
                 sys.argv = saved_argv
             generated = Path(WEB) / 'current'
