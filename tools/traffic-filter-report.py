@@ -22,6 +22,7 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
+from automation_analysis import load_redirect_witnesses
 from automation_analysis import RULES as CORPUS_RULES, prepare as prepare_automation, apply_report as apply_automation
 RECORD = re.compile(rb'^\S+ \S+ \S+ \[[^\]]+\] "((?:[^"\\]|\\.)*)" ([1-5][0-9]{2}) ([0-9]+|-) ')
 CLAIM = re.compile(r'(?:^|[^A-Za-z0-9])((?:Chrome|CriOS|Firefox|FxiOS|Safari|Edg|OPR|Opera)/[0-9][0-9.]{0,31})', re.I | re.A)
@@ -750,8 +751,17 @@ def _build(config, input_directory, output_directory, perl='perl', prefix='/vsta
     # Existing expansion triggers were already frozen above, so no new rule can
     # promote a weak witness into source-IP/month exclusion.
     available = [entry for entry in daily if not entry.get('classification_unavailable') and not entry.get('empty_partition')]
+    unavailable = {e['day'] for e in daily if e.get('classification_unavailable')}
+    redirects = {}
+    if cfg['compound_automation']['enabled']:
+        try:
+            redirects = load_redirect_witnesses(inputs, {
+                entry['day']: {'sha256': entry['input_sha256']} for entry in daily},
+                unavailable_days=unavailable)
+        except (OSError, ValueError, OverflowError, RecursionError):
+            pass
     automation = prepare_automation([output / 'reports' / (e['day'] + '.json') for e in available], cfg,
-                                   {e['day'] for e in daily if not e.get('classification_unavailable')})
+                                    {e['day'] for e in daily} - unavailable, redirects, unavailable)
     for entry in available:
         path = output / 'reports' / (entry['day'] + '.json')
         report = json.loads(path.read_bytes().decode('utf-8'))

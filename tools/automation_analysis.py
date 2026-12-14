@@ -9,7 +9,9 @@ import datetime
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import stat
 
 RULES = ('compound_automation', 'scheduled_automation', 'inferred_scanner', 'declared_automation',
          'wp_micro_probe', 'metadata_requests')
@@ -19,6 +21,16 @@ MAX_RECORDS = 500000
 MAX_GROUPS = 100000
 MAX_REPORT_BYTES = 128 * 1024 * 1024
 MAX_CORPUS_BYTES = 768 * 1024 * 1024
+REDIRECT_LOG = 'vstats-compound-witness'
+REDIRECT_DIRECTORY = 'redirect-witnesses'
+REDIRECT_VERSION = 'vstats-redirect-v1'
+REDIRECT_LOG_BYTES = 128 * 1024
+REDIRECT_LOG_SECONDS = 86400
+REDIRECT_AGENT = ('Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) '
+                  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1')
+REDIRECT_ALIASES = ('apex', 'www')
+REDIRECT_PORTS = {'http': 80, 'https': 443}
+REDIRECT_REFERRERS = {'-'} | {scheme + ':' + alias for scheme in REDIRECT_PORTS for alias in REDIRECT_ALIASES}
 ASSET = re.compile(r'\.(?:css|[cm]?js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|pdf|zip|gz|mp[34]|webm|ogg|wav)$', re.I)
 PLATFORMLESS = re.compile(r'^Mozilla/5\.0 AppleWebKit/[0-9.]+ \(KHTML, like Gecko\) Chrome/[0-9.]+ Safari/[0-9.]+$')
 SITEMAP = re.compile(r'^/(?:[A-Za-z0-9_-]+/)*(?:sitemap(?:[_-]index)?|[A-Za-z0-9_-]+-sitemap[0-9]*|wp-sitemap-[A-Za-z0-9_-]+)\.xml(?:\.gz)?$')
@@ -26,6 +38,90 @@ SITEMAP = re.compile(r'^/(?:[A-Za-z0-9_-]+/)*(?:sitemap(?:[_-]index)?|[A-Za-z0-9
 
 def identity(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
+
+
+def read_witness_file(path, maximum):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(str(path), flags), 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                or before.st_mode & 0o022 or before.st_size > maximum):
+            raise ValueError('Untrusted or oversized redirect witness input')
+        raw = stream.read(before.st_size + 1)
+        after = os.stat(str(path), follow_symlinks=False)
+        if len(raw) != before.st_size or any(
+                getattr(before, key) != getattr(after, key) for key in
+                ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')):
+            raise ValueError('Redirect witness input changed during snapshot')
+    return raw
+
+
+def _witness_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('Duplicate redirect witness field')
+    return value
+
+
+def load_redirect_witnesses(corpus, days, site=None, unavailable_days=()):
+    directory = corpus / REDIRECT_DIRECTORY
+    if not os.path.lexists(str(directory)):
+        return {}
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError('Untrusted redirect witness directory')
+    result, sites, records, size = {}, set(), 0, 0
+    for path in sorted(directory.iterdir()):
+        day = path.stem
+        if path.suffix != '.json' or day not in days:
+            raise ValueError('Redirect witness has no retained primary day')
+        raw = read_witness_file(path, MAX_REPORT_BYTES - size)
+        size += len(raw)
+        value = json.loads(raw.decode('utf-8'), object_pairs_hook=_witness_object)
+        if (not isinstance(value, dict) or set(value) !=
+                {'version', 'site', 'input_sha256', 'observability_sha256', 'records'} or
+                value['version'] != REDIRECT_VERSION or value['input_sha256'] != days[day]['sha256'] or
+                not isinstance(value['site'], str) or not re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,252}', value['site']) or
+                (site is not None and value['site'] != site) or not isinstance(value['records'], list) or
+                not isinstance(value['observability_sha256'], str) or
+                not re.fullmatch(r'[0-9a-f]{64}', value['observability_sha256'])):
+            raise ValueError('Redirect witness does not bind to its input')
+        day_available = day not in unavailable_days
+        if day_available:
+            expected_metadata = days[day].get('observability_sha256')
+            if expected_metadata is None:
+                metadata = read_witness_file(corpus / (day + '.observability.json'), 32 * 1024 * 1024)
+                expected_metadata = hashlib.sha256(metadata).hexdigest()
+            if value['observability_sha256'] != expected_metadata:
+                raise ValueError('Redirect witness does not bind to its source metadata')
+        records += len(value['records'])
+        if records > MAX_RECORDS:
+            raise ValueError('Redirect witness record limit exceeded')
+        indexed, joined = {}, set()
+        for item in value['records']:
+            if not isinstance(item, list) or len(item) != 6 or any(type(x) is not int for x in item[:5]):
+                raise ValueError('Invalid redirect witness record')
+            key, proof = tuple(item[:5]), item[5]
+            stamp, local, remote, keepalive, status = key
+            if (not 0 <= stamp < 253402300800 or
+                    datetime.datetime.utcfromtimestamp(stamp).date().isoformat() != day or
+                    local not in REDIRECT_PORTS.values() or not 1 <= remote <= 65535 or
+                    not 0 <= keepalive <= 1000000 or status not in (200, 301) or key in indexed):
+                raise ValueError('Ambiguous or invalid redirect witness key')
+            if proof is not None:
+                if (not isinstance(proof, list) or len(proof) != 3 or
+                        not all(isinstance(part, str) for part in proof) or
+                        not re.fullmatch(r'[0-9a-f]{64}', proof[0]) or proof[0] in joined or
+                        proof[1] not in REDIRECT_ALIASES or proof[2] not in REDIRECT_REFERRERS):
+                    raise ValueError('Invalid joined redirect witness')
+                joined.add(proof[0])
+            indexed[key] = proof
+        sites.add(value['site'])
+        if day_available:
+            result[day] = (value['site'], raw, indexed)
+    if len(sites) > 1:
+        raise ValueError('Inconsistent redirect witness site')
+    return result
 
 
 def canonical_ip(value):
@@ -72,6 +168,9 @@ def _bare_host(value):
     return value[4:] if value.startswith('www.') else value
 
 
+CONTINUITY_SECONDS = 1800
+
+
 def _continuity(rows):
     """Only observed positive navigation/asset edges supply a veto."""
     pages = {}
@@ -79,7 +178,7 @@ def _continuity(rows):
         row['_continuous'] = False
     for row in rows:
         previous = pages.get(row.get('referrer_path'))
-        if (previous and row['timestamp'] - previous['timestamp'] <= 1800 and
+        if (previous and row['timestamp'] - previous['timestamp'] <= CONTINUITY_SECONDS and
                 row['field_observability'].get('referrer') == 'value' and
                 _bare_host(row.get('referrer_host')) == _bare_host(row['_host']) and
                 row['status'] in (200, 206, 304)):
@@ -97,7 +196,92 @@ def _continuity(rows):
     return times, veto
 
 
-def prepare(report_paths, config, valid_days):
+_RedirectHop = collections.namedtuple('_RedirectHop', 'row origins referrers witnessed')
+
+
+def _redirect_hop(row, source, site, evidence):
+    fields = row['field_observability']
+    aliases = {'apex': site, 'www': 'www.' + site}
+    if (not row['_client'] or row['method'] != 'GET' or source.get('target') != '/' or
+            row['user_agent'] != REDIRECT_AGENT or fields.get('user_agent') != 'value' or
+            row['source_format'] != 'combined' or row['client_source'] != 'socket_peer' or
+            (row['_host'] and row['_host'] not in aliases.values())):
+        return None
+    scheme = source.get('scheme')
+    observed = fields.get('referrer')
+    if evidence:
+        key, alias, referrer = evidence
+        counters = source.get('connection_fields') or {}
+        request = (row['timestamp'], REDIRECT_PORTS.get(scheme), counters.get('remote_port'),
+                   counters.get('keepalive'), row['status'])
+        if key == request:
+            origin = (scheme + ':' + alias,)
+            if scheme == 'http' and row['status'] == 301 and referrer == '-' and observed in ('absent', 'unobserved'):
+                return _RedirectHop(row, origin, (), True)
+            if scheme == 'https' and row['_host'] and observed == 'value' and referrer != '-':
+                return _RedirectHop(row, origin, (referrer,), True)
+
+    # Unwitnessed hops can only veto an episode.
+    schemes = (scheme,) if scheme in REDIRECT_PORTS else REDIRECT_PORTS
+    origins = tuple(s + ':' + a for s in schemes for a in aliases)
+    host, path = (row['referrer_host'], row['referrer_path']) if observed == 'value' else (None, None)
+    referrers = tuple(s + ':' + a for s in REDIRECT_PORTS for a in aliases
+                      if observed != 'absent' and path in (None, '/') and host in (None, aliases[a]))
+    return _RedirectHop(row, origins, referrers, False)
+
+
+def _redirect_matches(streams, window, groups, unavailable):
+    margin = CONTINUITY_SECONDS + 5
+    for stream in streams:
+        buckets = collections.defaultdict(list)
+        for hop in sorted(stream, key=lambda x: (x.row['timestamp'], x.row['_key'])):
+            for origin in hop.origins:
+                buckets['origin', origin].append(hop)
+            for referrer in hop.referrers:
+                buckets['referrer', referrer].append(hop)
+        index = {key: ([hop.row['timestamp'] for hop in hops], hops) for key, hops in buckets.items()}
+
+        def only(kind, url, earliest, latest):
+            times, hops = index.get((kind, url), ((), ()))
+            lo = bisect.bisect_left(times, earliest)
+            hi = bisect.bisect_right(times, latest)
+            return hops[lo] if hi - lo == 1 else None
+
+        for first in stream:
+            if not first.witnessed or not first.origins[0].startswith('http:'):
+                continue
+            start = first.row['timestamp']
+            alias = first.origins[0].split(':')[1]
+            other = 'www' if alias == 'apex' else 'apex'
+            chain = [first]
+            for target in ('https:' + alias, 'https:' + other):
+                current = chain[-1]
+                origin = current.origins[0]
+                successor = only('referrer', origin, current.row['timestamp'], start + window)
+                if not successor or not successor.witnessed or successor.origins[0] != target:
+                    break
+                stamp = successor.row['timestamp']
+                if only('origin', origin, stamp - window, stamp) is not current:
+                    break
+                chain.append(successor)
+                if successor.row['status'] == 200:
+                    break
+            rows = [hop.row for hop in chain]
+            if rows[-1]['status'] != 200:
+                continue
+            end = rows[-1]['timestamp']
+            if (start - margin) // 86400 in unavailable or (end + margin) // 86400 in unavailable:
+                continue
+            continuity = [groups.get((row['_client'], row['_host'], row['user_agent'])) for row in rows]
+            if any(group and group[1](start - 5, end + 5) for group in continuity):
+                continue
+            proof = {'from': start, 'until': end, 'requests': len(rows), 'distinct': len(rows),
+                     'classes': ['browser claim with contradictory capabilities', 'redirect-linked referrer']}
+            for row in rows[1:]:
+                yield row, proof
+
+
+def prepare(report_paths, config, valid_days, redirect_witnesses=None, unavailable_days=()):
     """Learn once from disjoint primary details, never duplicated day halos.
 
     Resource maxima bound this optional layer. On overflow the caller retains
@@ -110,6 +294,9 @@ def prepare(report_paths, config, valid_days):
         result['context_sha256'] = identity({'version': VERSION, 'status': 'disabled'})
         return result
     features, bindings, quoted = [], [], collections.defaultdict(lambda: [0, 0, set()])
+    ca = config['compound_automation']
+    redirect_streams, redirect_bindings = collections.defaultdict(list), []
+    redirect_site = next(iter(redirect_witnesses.values()))[0] if ca['enabled'] and redirect_witnesses else None
     metadata = config['metadata_requests']
     metadata_paths = set(metadata['paths'])
     byte_count, record_count = 0, 0
@@ -131,6 +318,12 @@ def prepare(report_paths, config, valid_days):
         report = json.loads(raw.decode('utf-8'))
         bindings.append((path.stem, report['input_sha256'], report.get('observability_sha256'),
                          report.get('operator_evidence', {}).get('sha256')))
+        witness = redirect_witnesses.get(path.stem) if redirect_site else None
+        by_request = {}
+        if witness:
+            _, witness_raw, records = witness
+            by_request = {proof[0]: (key, proof[1], proof[2]) for key, proof in records.items() if proof}
+        witness_used = False
         for source in report['details']:
             record_count += 1
             if record_count > MAX_RECORDS:
@@ -148,6 +341,11 @@ def prepare(report_paths, config, valid_days):
             row['_host'] = row['observed_vhost'] or row['host']
             row['_client'] = canonical_ip(row['client'])
             row['field_observability'] = row['field_observability'] or {}
+            if redirect_site:
+                hop = _redirect_hop(row, source, redirect_site, by_request.get(row['request_id']))
+                if hop:
+                    redirect_streams[row['_client']].append(hop)
+                    witness_used |= hop.witnessed
             ua = row['user_agent']
             if row['field_observability'].get('user_agent') == 'value' and ua:
                 slot = quoted[(path.stem, row['source_format'])]
@@ -160,8 +358,15 @@ def prepare(report_paths, config, valid_days):
                     row['method'] and row['status'] and
                     row['field_observability'].get('user_agent') in ('value', 'absent')):
                 features.append(row)
-    result['context_sha256'] = identity({'version': VERSION, 'config': {k: config[k] for k in RULES},
-                                        'primary_inputs': bindings, 'valid_days': sorted(valid_days)})
+        if witness_used:
+            redirect_bindings.append((path.stem, hashlib.sha256(witness_raw).hexdigest()))
+    context = {'version': VERSION, 'config': {k: config[k] for k in RULES},
+               'primary_inputs': bindings, 'valid_days': sorted(valid_days)}
+    if redirect_bindings:
+        context['redirect_witnesses'] = redirect_bindings
+        if unavailable_days:
+            context['unavailable'] = sorted(unavailable_days)
+    result['context_sha256'] = identity(context)
     for proofs in result['matches'].values():
         proofs['metadata_requests']['corpus_sha256'] = result['context_sha256']
     groups = collections.defaultdict(list)
@@ -178,7 +383,6 @@ def prepare(report_paths, config, valid_days):
         selected.setdefault(rule, dict(proof, rule_id=rule + '_v1', corpus_sha256=result['context_sha256']))
 
     group_info = {}
-    ca = config['compound_automation']
     for key, rows in groups.items():
         rows.sort(key=lambda r: (r['timestamp'], r['_key']))
         times, veto = _continuity(rows)
@@ -224,6 +428,12 @@ def prepare(report_paths, config, valid_days):
                 for j in range(max(left, assigned + 1), right + 1):
                     mark(candidates[j][0], 'compound_automation', proof)
                 assigned = right
+
+    if redirect_bindings:
+        epoch = datetime.datetime(1970, 1, 1)
+        unavailable = {(datetime.datetime.strptime(day, '%Y-%m-%d') - epoch).days for day in unavailable_days}
+        for row, proof in _redirect_matches(redirect_streams.values(), ca['window_seconds'], group_info, unavailable):
+            mark(row, 'compound_automation', proof)
 
     # Whole-UTC-week path/weekday signatures. Hold out the request's own cycle;
     # a cohort UA alone never labels a homepage or an entire source address.

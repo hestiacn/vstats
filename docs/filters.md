@@ -13,6 +13,9 @@ These independently selectable components operate on the retained site corpus:
   exact-client/known-vhost/observed-UA episode: a rare, genuinely quoted browser
   claim plus a successful content burst, or an observed-empty claim plus a
   multi-family metadata fetch. Missing logging is never an empty claim.
+  The companion log in step 2 supplies evidence for a unique homepage redirect
+  chain. Each HTTPS referrer must name the exact preceding root URL. The
+  rule keeps the HTTP start and can exclude only witnessed HTTPS requests.
 * **Scheduled crawling** learns distinctive weekday/API/feed/font patterns
   across complete UTC weeks. The target week cannot corroborate itself.
   A homepage qualifies only when that same source and observed UA have their
@@ -186,6 +189,155 @@ separate native-accounting PR.
    logs); set it false when referrers were not observed. Common logs cannot
    supply observed user agents or referrers. Missing declarations produce no
    new provenance; trustworthy existing retained sidecars remain usable.
+
+   Use combined `VSTATS2` with remote port and keepalive. Declare `socket_peer`
+   sources and observed HTTPS referrers. `apex` is the exact `sites.json` key.
+   `www` prepends `www.`. Escape dots. A `www.` key leaves the bare host
+   unwitnessed. Omit HTTP `vhost` only for a source serving just those aliases.
+   Use Apache 2.4.19 or later on Linux, Python 3.6 or later, `prlimit` and
+   `rotatelogs`, ports 80/443, and primary rotations at least 24 hours
+   apart. The configured `source_log` directory must be root-owned and
+   accessible only to root. This example uses `/var/log/httpd`.
+   [Apache logging reference](https://httpd.apache.org/docs/2.4/mod/mod_log_config.html#globallog)
+
+   Save the following writer as `/etc/httpd/conf.d/vstats-redirect-witness.py`
+   with owner `root:root` and mode `0644`. Create the regular capture file
+   `/var/log/httpd/vstats-compound-witness` with owner `root:root` and mode
+   `0600`. On SELinux systems use the normal Apache configuration and log
+   types for those paths, such as `httpd_config_t` and `httpd_log_t`.
+
+   ```python
+   import os
+   import resource
+   import select
+   import stat
+   import subprocess
+   import sys
+   import time
+
+   LOG = "/var/log/httpd/vstats-compound-witness"
+   BLOCK = 65536
+   DAY = 86400
+
+
+   def check_log(info):
+       if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+           raise RuntimeError("expected a private, root-owned capture file")
+
+
+   def start_rotation():
+       check_log(os.lstat(LOG))
+       return subprocess.Popen(
+           ["/usr/sbin/rotatelogs", "-f", "-t", "-c", LOG, str(DAY), "64K"],
+           stdin=subprocess.DEVNULL,
+       )
+
+
+   def next_boundary():
+       return (int(time.time()) // DAY + 1) * DAY
+
+
+   def capture():
+       if (resource.getrlimit(resource.RLIMIT_FSIZE)[0] != 2 * BLOCK
+               or resource.getrlimit(resource.RLIMIT_CORE)[0] != 0):
+           raise RuntimeError("capture writer limits were not applied")
+
+       output = None
+       partial = b""
+       rotation = start_rotation()
+       deadline = next_boundary()
+       try:
+           while True:
+               if rotation is not None:
+                   status = rotation.poll()
+                   if status is not None:
+                       rotation = None
+                       if status:
+                           raise RuntimeError("capture rotation failed")
+                       output = os.open(LOG, os.O_WRONLY | os.O_APPEND
+                                        | os.O_NOFOLLOW | os.O_NONBLOCK)
+                       check_log(os.fstat(output))
+
+               # Check a pending rotation once per idle second and drain ready input.
+               timeout = 1 if rotation is not None else max(0, deadline - time.time())
+               ready, _, _ = select.select([0], [], [], timeout)
+               incoming = os.read(0, BLOCK - len(partial)) if ready else None
+               if incoming == b"":
+                   return
+               records = b""
+               if incoming:
+                   block = partial + incoming
+                   boundary = block.rfind(b"\n") + 1
+                   records, partial = block[:boundary], block[boundary:]
+                   if len(partial) == BLOCK:
+                       raise RuntimeError("capture record exceeded the read limit")
+               if rotation is not None:
+                   continue
+
+               if time.time() >= deadline or (incoming and os.fstat(output).st_size >= BLOCK):
+                   os.close(output)
+                   output = None
+                   rotation = start_rotation()
+                   deadline = next_boundary()
+                   continue
+               if records and os.write(output, records) != len(records):
+                   raise OSError("capture append was incomplete")
+       finally:
+           if output is not None:
+               os.close(output)
+           if rotation is not None and rotation.poll() is None:
+               try:
+                   rotation.terminate()
+               except OSError:
+                   pass
+
+
+   if __name__ == "__main__":
+       try:
+           capture()
+       except (OSError, RuntimeError) as error:
+           print("Vstats redirect capture disabled: {}".format(error), file=sys.stderr)
+           while os.read(0, BLOCK):
+               pass
+   ```
+
+   Add these Apache directives and substitute the configured site aliases.
+
+   ```apacheconf
+   SetEnvIfExpr "%{REQUEST_METHOD} == 'GET' && %{REQUEST_URI} == '/' && %{QUERY_STRING} == '' && req_novary('Host') =~ m#^example[.]test(?::(80|443))?$#i" VSTATS_WITNESS_ALIAS=apex
+   SetEnvIfExpr "%{REQUEST_METHOD} == 'GET' && %{REQUEST_URI} == '/' && %{QUERY_STRING} == '' && req_novary('Host') =~ m#^www[.]example[.]test(?::(80|443))?$#i" VSTATS_WITNESS_ALIAS=www
+   SetEnvIfExpr "req_novary('User-Agent') == 'Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1'" VSTATS_WITNESS_CLAIM=1
+   SetEnvIfExpr "-n req_novary('Referer')" VSTATS_WITNESS_REF=1
+   SetEnvIfExpr "req_novary('Accept') =~ m#(^|,)[[:space:]]*image/avif[[:space:]]*(,|$)#i" VSTATS_WITNESS_AVIF=1
+   SetEnvIfExpr "req_novary('Accept') =~ m#(^|,)[[:space:]]*application/signed-exchange;v=b3;q=0[.]7[[:space:]]*(,|$)#i" VSTATS_WITNESS_SXG=1
+   LogFormat "vstats-redirect-v1 %{sec}t %v %<{VSTATS_WITNESS_ALIAS}e %{local}p %{remote}p %k %>s %<{VSTATS_WITNESS_CLAIM}e %<{VSTATS_WITNESS_REF}e %<{VSTATS_WITNESS_AVIF}e %<{VSTATS_WITNESS_SXG}e" vstats_redirect_witness
+   GlobalLog "|/usr/bin/prlimit --fsize=131072: --core=0: -- /usr/bin/python3 -I -B /etc/httpd/conf.d/vstats-redirect-witness.py" vstats_redirect_witness "expr=reqenv('VSTATS_WITNESS_ALIAS') =~ m#^(apex|www)$# && reqenv('VSTATS_WITNESS_CLAIM') == '1'"
+   ```
+
+   Verify aliases, rules and limits before capture. Exclude the file from
+   other rotation, backup, archive and shipping. It omits IPs and raw headers.
+   The writer checks its kernel-enforced 128 KiB file-size limit and zero
+   core limit before opening the capture. A separate native `rotatelogs`
+   process clears the file at startup, at the UTC day boundary even when
+   idle, or when the file reaches the 64 KiB rotation threshold. It receives
+   empty stdin. The capped writer drains the pipe during rotation and
+   after a capture failure. Rotation can discard unimported observations.
+   If the writer stops, the reader refuses observations over 24 hours old.
+   Before switching Vstats versions, pause Vstats updates, stop Apache and
+   wait until its capture writer has exited. Truncate the capture file in
+   place, keeping its owner, mode and SELinux type, then switch versions.
+   After truncation, wait until the UTC clock advances to a later epoch
+   second before starting Apache. Verify the writer is running before
+   resuming updates. This discards unimported companion observations;
+   primary logs are unchanged.
+   Remove the file when retiring the capture.
+   [Apache rotation reference](https://httpd.apache.org/docs/2.4/programs/rotatelogs.html)
+
+   Keep the corpus directories named by active receipts with their primary
+   days. Only regular updates import captures. Preview and Apply use
+   the same evidence for identical input.
+   Missing capture or failed optional writes preserve base reporting.
+   Older logs without versioned alias evidence use existing rules.
 
 3. Browser controls follow each site's native `AllowToUpdateStatsFromBrowser`:
    `1` displays editing, Preview and Apply & reprocess; `0` hides those actions
